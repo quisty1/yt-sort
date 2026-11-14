@@ -1,10 +1,14 @@
 # yt-sort
 
+[English](#english) · [Русский](#русский)
+
+## English
+
 `yt-sort` is a small Chrome extension for organizing YouTube playlists by video
 duration. It works with playlists you can edit, including **Watch Later**, and
 runs entirely in the active YouTube tab.
 
-## What it does
+### What it does
 
 - sorts the complete playlist from shortest to longest or longest to shortest;
 - optionally keeps videos outside a selected duration range at the end;
@@ -15,7 +19,7 @@ runs entirely in the active YouTube tab.
 - verifies that YouTube accepted the new order before reporting success;
 - supports YouTube's light and dark themes.
 
-## Install
+### Install
 
 1. Download or clone this repository.
 2. Open `chrome://extensions` in Chrome or another Chromium-based browser.
@@ -23,7 +27,7 @@ runs entirely in the active YouTube tab.
 4. Click **Load unpacked**.
 5. Select the `extension` directory from this repository.
 
-## Use
+### Use
 
 1. Sign in to YouTube.
 2. Open a playlist you own or open **Watch Later**.
@@ -38,7 +42,7 @@ the result is immediately visible.
 Keep the playlist in **Manual** mode after sorting. Selecting one of YouTube's
 automatic ordering modes can replace the custom order.
 
-## Additional tools
+### Additional tools
 
 Open **More** in the panel to:
 
@@ -50,7 +54,7 @@ When unavailable videos are detected, use **Remove unavailable** to review the
 entries first. Removal is permanent for that playlist and starts only after
 confirmation.
 
-## Settings
+### Settings
 
 - **Refresh the page after sorting** — displays the server-side order after a
   successful run.
@@ -64,14 +68,14 @@ confirmation.
 Settings are stored in the current browser profile. The operation log is kept
 only for the current tab and survives the automatic post-sort reload.
 
-## How it works
+### How it works
 
 The content script runs in the YouTube page context. It prefers YouTube's own
 playlist endpoint for fast server-side reordering and falls back to verified
 drag-and-drop when that endpoint is unavailable. Both paths re-read the current
 order and stop on navigation, cancellation, or failed verification.
 
-## Limitations
+### Limitations
 
 - Only playlists editable by the signed-in account can be reordered.
 - Sorting depends on YouTube's current page structure and internal playlist
@@ -79,14 +83,31 @@ order and stop on navigation, cancellation, or failed verification.
 - Live streams and entries without a readable duration are placed at the end.
 - Very large playlists or temporary YouTube throttling may require another run.
 
-## Privacy
+### Privacy
 
 The extension has no external service or analytics. It reads and updates the
 open playlist through YouTube and stores preferences locally in the browser.
 
-## Project files
+### Project files
 
 - `extension/manifest.json` — Chrome Manifest V3 configuration.
 - `extension/yt-sort.js` — playlist loading, sorting, verification, cleanup,
   export, and user interface logic.
 - `extension/icons/` — extension icons.
+
+## Русский
+
+Расширение для Chrome и других браузеров Chromium сортирует редактируемые плейлисты YouTube по длительности видео. Поддерживает плейлист «Смотреть позже», выбор диапазона длительности и экспорт текущего порядка в CSV.
+
+### Установка и использование
+
+1. Скачайте или клонируйте репозиторий.
+2. Откройте `chrome://extensions`, включите режим разработчика и нажмите **Загрузить распакованное расширение**.
+3. Выберите папку `extension/`. Войдите в YouTube и откройте плейлист, который можете редактировать.
+4. Включите ручной порядок YouTube, выберите направление сортировки в панели расширения и запустите её.
+
+Расширение проверяет сохранённый в YouTube порядок перед сообщением об успехе. После сортировки оставьте ручной режим, чтобы YouTube не заменил порядок. Панель показывает суммарную и среднюю длительность, а также обнаруженные недоступные видео; их удаление требует отдельного подтверждения.
+
+### Ограничения и данные
+
+Трансляции и записи без читаемой длительности помещаются в конец. Работа зависит от интерфейса и внутренних запросов YouTube. Настройки хранятся в текущем профиле браузера; стороннего сервиса и аналитики нет. Логика находится в `extension/yt-sort.js`, настройки Manifest V3 — в `extension/manifest.json`.
