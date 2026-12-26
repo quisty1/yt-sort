@@ -5,3 +5,6 @@
 # Private development notes.
 /docs/todo/*
 !/docs/todo/README.md
+
+node_modules/
+.DS_Store

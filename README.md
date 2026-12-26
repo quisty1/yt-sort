@@ -1,113 +1,78 @@
-# yt-sort
+# yt-sort 1.0
 
 [English](#english) · [Русский](#русский)
 
 ## English
 
-`yt-sort` is a small Chrome extension for organizing YouTube playlists by video
-duration. It works with playlists you can edit, including **Watch Later**, and
-runs entirely in the active YouTube tab.
-
-### What it does
-
-- sorts the complete playlist from shortest to longest or longest to shortest;
-- optionally keeps videos outside a selected duration range at the end;
-- shows the number of videos, total watch time, and average duration;
-- detects private, deleted, and otherwise unavailable videos;
-- removes unavailable entries only after a separate confirmation;
-- exports the current playlist order to CSV;
-- verifies that YouTube accepted the new order before reporting success;
-- supports YouTube's light and dark themes.
+Sort editable YouTube playlists, including **Watch Later**, by duration. The extension runs in the playlist page. No separate account, analytics or external service.
 
 ### Install
 
-1. Download or clone this repository.
-2. Open `chrome://extensions` in Chrome or another Chromium-based browser.
-3. Enable **Developer mode**.
-4. Click **Load unpacked**.
-5. Select the `extension` directory from this repository.
+1. Open `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**.
+2. Select the **extension** directory. If updating a previous installation, reload the extension and the YouTube tab. It requests local storage for preferences and order history.
+3. Open a playlist on www.youtube.com. In YouTube's order menu select **Manual**. The panel appears below playlist actions.
 
-### Use
+### Sort and restore
 
-1. Sign in to YouTube.
-2. Open a playlist you own or open **Watch Later**.
-3. Set YouTube's built-in playlist order to **Manual**.
-4. Choose **Shortest first** or **Longest first** in the extension panel.
-5. Click **Sort playlist**.
+- Select shortest or longest first, then a preset or custom minute range. Limits are inclusive. By default, excluded entries go to the end in their previous relative order. Settings can pin out-of-range entries and untimed or unavailable entries separately. Ties retain their order.
+- Click **Sort playlist**. Sorting starts immediately, without a preview. Opening a URL never starts a write. Leave the YouTube order on Manual.
+- Before sorting or restoring, yt-sort saves the current order. Open **History** to review and restore it. New items keep their positions and missing entries are skipped. The last five snapshots per playlist are retained with a 30-day age limit checked on history access.
+- **Stop** cancels pending work. Already sent changes can persist. Refresh to verify and resume an interrupted sort or restore a snapshot. An unconfirmed result is not proof of success.
+- YouTube can reject changes or change its internal API or page layout. The extension blocks writes for detected incomplete lists and ambiguous entry IDs. If only the page can be read, the slower drag fallback requires a matching count and identifiable entries. Its result needs independent verification.
 
-The extension reads the full playlist, calculates the desired order, applies
-the changes, and checks the saved order. By default, the page then reloads so
-the result is immediately visible.
+### Tools
 
-Keep the playlist in **Manual** mode after sorting. Selecting one of YouTube's
-automatic ordering modes can replace the custom order.
-
-### Additional tools
-
-Open **More** in the panel to:
-
-- export the playlist as a CSV file;
-- copy the operation log;
-- change sorting and diagnostic settings.
-
-When unavailable videos are detected, use **Remove unavailable** to review the
-entries first. Removal is permanent for that playlist and starts only after
-confirmation.
-
-### Settings
-
-- **Refresh the page after sorting** — displays the server-side order after a
-  successful run.
-- **Only sort videos within a duration range** — sorts matching videos and
-  places the rest at the end.
-- **Delay between actions** — controls fallback drag-and-drop pacing.
-- **Actions per request** — controls the YouTube request batch size.
-- **Missing-video tolerance** — allows a run to continue when YouTube reports
-  more entries than it returns or renders.
-
-Settings are stored in the current browser profile. The operation log is kept
-only for the current tab and survives the automatic post-sort reload.
-
-### How it works
-
-The content script runs in the YouTube page context. It prefers YouTube's own
-playlist endpoint for fast server-side reordering and falls back to verified
-drag-and-drop when that endpoint is unavailable. Both paths re-read the current
-order and stop on navigation, cancellation, or failed verification.
-
-### Limitations
-
-- Only playlists editable by the signed-in account can be reordered.
-- Sorting depends on YouTube's current page structure and internal playlist
-  requests, which YouTube may change without notice.
-- Live streams and entries without a readable duration are placed at the end.
-- Very large playlists or temporary YouTube throttling may require another run.
+- Open the chart for duration distribution, average, median, extrema and watch time at different speeds. Unknown durations and unavailable entries are excluded from these totals.
+- Review unavailable entries and duplicates separately. Nothing is preselected. Duplicate detection uses video IDs. Keep at least one copy. **Removal is permanent for this playlist. Order history cannot restore removed entries.**
+- Export the displayed snapshot in CSV, JSON, Markdown or TXT, or copy the list. Refresh first if another tab changed the playlist. JSON is a data export, not an automatic import format.
+- Choose English, Russian or automatic language, save preferences globally or for the playlist, and open diagnostics in Settings.
 
 ### Privacy
 
-The extension has no external service or analytics. It reads and updates the
-open playlist through YouTube and stores preferences locally in the browser.
-
-### Project files
-
-- `extension/manifest.json` — Chrome Manifest V3 configuration.
-- `extension/yt-sort.js` — playlist loading, sorting, verification, cleanup,
-  export, and user interface logic.
-- `extension/icons/` — extension icons.
+The extension reads page metadata and uses the current YouTube session to request and edit the open playlist directly on YouTube. It keeps preferences and snapshot entry IDs in extension storage. The current tab's diagnostic log and short-lived reload summary use session storage. Settings includes an option to erase local data. The standalone userscript uses the site's local storage instead of extension storage.
 
 ## Русский
 
-Расширение для Chrome и других браузеров Chromium сортирует редактируемые плейлисты YouTube по длительности видео. Поддерживает плейлист «Смотреть позже», выбор диапазона длительности и экспорт текущего порядка в CSV.
+**yt-sort** сортирует редактируемые плейлисты YouTube по длительности, включая «Смотреть позже». Расширение работает на странице плейлиста без отдельной регистрации и аналитики.
 
-### Установка и использование
+### Установка
 
-1. Скачайте или клонируйте репозиторий.
-2. Откройте `chrome://extensions`, включите режим разработчика и нажмите **Загрузить распакованное расширение**.
-3. Выберите папку `extension/`. Войдите в YouTube и откройте плейлист, который можете редактировать.
-4. Включите ручной порядок YouTube, выберите направление сортировки в панели расширения и запустите её.
+1. Откройте `chrome://extensions`, включите режим разработчика и нажмите «Загрузить распакованное расширение».
+2. Выберите папку **extension**. При обновлении перезагрузите расширение и вкладку с YouTube. Для настроек и истории расширение запрашивает разрешение на локальное хранилище.
+3. Откройте плейлист на www.youtube.com. Выберите в YouTube ручной порядок. Панель появится под действиями плейлиста.
 
-Расширение проверяет сохранённый в YouTube порядок перед сообщением об успехе. После сортировки оставьте ручной режим, чтобы YouTube не заменил порядок. Панель показывает суммарную и среднюю длительность, а также обнаруженные недоступные видео; их удаление требует отдельного подтверждения.
+### Сортировка и восстановление
 
-### Ограничения и данные
+- Выберите направление сортировки и длительность. Обе границы диапазона включаются. По умолчанию остальные видео перемещаются в конец с сохранением взаимного порядка. В настройках можно отдельно закрепить позиции видео вне диапазона и видео без длительности или доступа. Ролики одинаковой длительности сохраняют взаимный порядок.
+- Нажмите «Сортировать». Сортировка начнётся сразу, без предпросмотра. Переход по ссылке не запускает запись. После сортировки оставьте ручной порядок YouTube.
+- Перед сортировкой и восстановлением расширение сохраняет исходный порядок. В «Истории» доступны до пяти копий на плейлист. Копии старше 30 дней очищаются при обращении к истории. Новые записи остаются на своих местах, удалённые пропускаются.
+- «Остановить» прекращает дальнейшую работу. Уже отправленные изменения могут сохраниться. Обновите данные для сверки, продолжите сортировку или верните порядок через историю.
+- Расширение зависит от внутреннего API и разметки YouTube. При обнаружении неполного списка или неоднозначных идентификаторов запись блокируется. Для резервной сортировки перетаскиванием нужны точное количество видео и идентификаторы записей. Сохранение такого результата нужно проверить отдельно.
 
-Трансляции и записи без читаемой длительности помещаются в конец. Работа зависит от интерфейса и внутренних запросов YouTube. Настройки хранятся в текущем профиле браузера; стороннего сервиса и аналитики нет. Логика находится в `extension/yt-sort.js`, настройки Manifest V3 — в `extension/manifest.json`.
+### Инструменты
+
+- Значок диаграммы открывает распределение длительности, среднее, медиану, минимум, максимум и расчёт времени просмотра с учётом скорости. Недоступные видео и ролики без длительности в расчёт не входят.
+- Проверьте недоступные видео и повторы отдельно. Изначально ничего не выбрано. Повторы определяются по ID видео. Минимум одна копия должна остаться. **Удаление из плейлиста необратимо. История порядка не возвращает удалённые записи.**
+- Экспортируйте текущий снимок в CSV, JSON, Markdown, TXT или скопируйте список. Если плейлист редактировался в другой вкладке, сначала обновите данные. Импорта из JSON нет.
+- В настройках можно выбрать язык, сохранить параметры для конкретного плейлиста, открыть диагностику и удалить локальные данные.
+
+### Приватность
+
+Расширение читает метаданные страницы и обращается напрямую к YouTube с текущей сессией. Настройки и идентификаторы записей для восстановления хранятся локально в хранилище расширения. Журнал и краткий итог операции сохраняются в сессии вкладки. Отдельный userscript использует локальное хранилище сайта.
+
+## Development
+
+Use Node.js 24 and npm. The checked-in extension works without a build step.
+
+```sh
+npm ci
+npm run check
+npm test
+npm run build
+npx playwright install chromium
+npm run e2e
+```
+
+The browser suite loads the unpacked extension in a temporary Chromium profile. All network traffic is intercepted. It never uses a real account. Set `CHROME_BIN` to use an existing Chromium binary and `SHOTS` to save screenshots.
+
+Edit `src/`, then build `extension/yt-sort.js`. The same bundle can run as a userscript. The Chrome package also needs `extension/context.js`, the read-only adapter for page metadata. The main extension runs in the isolated world. CI checks types, planner tests, generated bundle consistency and browser behavior.

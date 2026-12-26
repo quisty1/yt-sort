@@ -9,2518 +9,1878 @@
 // @icon              https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/icons/icon48.png
 // @downloadURL       https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/yt-sort.js
 // @updateURL         https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/yt-sort.js
-// @match             http://*.youtube.com/*
-// @match             https://*.youtube.com/*
+// @match             https://www.youtube.com/*
 // @grant             none
 // @run-at            document-idle
 // ==/UserScript==
 
-/*
- * YouTube playlist sorter.
- *
- * Every reorder is verified against either the current DOM or a fresh server
- * response. The extension reports success only after the final order has been
- * checked, and it surfaces partial or rejected operations in the on-page log.
- */
+"use strict";
 (() => {
-  'use strict';
-  const VERSION = '1.0.0';
-
-  // Keep a direct reference to the page window because the API engine needs
-  // YouTube-owned globals such as ytcfg and ytInitialData. unsafeWindow keeps
-  // the file compatible with page-context userscript managers as well.
-  const pageWin =
-    (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
-
-  // Store the mount guard on the page itself to make repeated injection idempotent.
-  if (pageWin.__ytSortLoaded) return;
-  pageWin.__ytSortLoaded = true;
-
-  // ======================================================================== settings
-  const SETTINGS_KEY = 'ytsort.settings';
-  // A finite sentinel keeps unknown durations sortable without relying on Infinity serialization.
-  const SENTINEL_LAST = 999999999999999999;
-
-  const DEFAULTS = Object.freeze({
-    sortMode: 'asc', // 'asc' | 'desc'
-    scope: 'all', // 'all' | 'loaded'
-    pacing: 400, // ms base unit for scroll/poll pacing (>=100)
-    tolerancePct: 10, // acceptable missing % vs reported count (0-100)
-    filterEnabled: false,
-    filterMinSec: 0,
-    filterMaxSec: 36000,
-    logVisible: false,
-    maxMovesPerRun: 0, // 0 = unlimited (test hook)
-    engine: 'auto', // 'auto' (API if available, else drag) | 'api' | 'drag'
-    apiBatchSize: 40, // moves per edit_playlist request
-    apiPacingMs: 250, // delay between batch requests
-    reloadAfterSort: true, // refresh the page after a successful sort so the new order is visible
-  });
-
-  // Clamp a numeric setting to its supported range and fall back on invalid input.
-  const num = (v, dflt, lo, hi) => {
-    const n = typeof v === 'string' ? parseInt(v, 10) : v;
-    if (typeof n !== 'number' || !Number.isFinite(n)) return dflt;
-    return Math.min(hi, Math.max(lo, n));
-  };
-  // Normalize booleans restored from storage.
-  const bool = (v, dflt) =>
-    typeof v === 'boolean'
-      ? v
-      : v === 'true'
-        ? true
-        : v === 'false'
-          ? false
-          : dflt;
-
-  // Sanitize persisted settings before any value reaches sorting or UI code.
-  const validateSettings = (raw) => {
-    const out = {
-      sortMode: raw.sortMode === 'desc' ? 'desc' : 'asc',
-      scope: raw.scope === 'loaded' ? 'loaded' : 'all',
-      pacing: num(raw.pacing, DEFAULTS.pacing, 100, 5000),
-      tolerancePct: num(raw.tolerancePct, DEFAULTS.tolerancePct, 0, 100),
-      filterEnabled: bool(raw.filterEnabled, DEFAULTS.filterEnabled),
-      filterMinSec: num(raw.filterMinSec, DEFAULTS.filterMinSec, 0, 360000),
-      filterMaxSec: num(raw.filterMaxSec, DEFAULTS.filterMaxSec, 0, 360000),
-      logVisible: bool(raw.logVisible, DEFAULTS.logVisible),
-      maxMovesPerRun: num(raw.maxMovesPerRun, 0, 0, 100000),
-      engine: ['auto', 'api', 'drag'].includes(raw.engine)
-        ? raw.engine
-        : 'auto',
-      apiBatchSize: num(raw.apiBatchSize, DEFAULTS.apiBatchSize, 1, 100),
-      apiPacingMs: num(raw.apiPacingMs, DEFAULTS.apiPacingMs, 0, 10000),
-      reloadAfterSort: bool(raw.reloadAfterSort, DEFAULTS.reloadAfterSort),
-    };
-    if (out.filterMinSec > out.filterMaxSec)
-      [out.filterMinSec, out.filterMaxSec] = [
-        out.filterMaxSec,
-        out.filterMinSec,
-      ];
-    return out;
-  };
-
-  // Restore saved settings when available.
-  const loadSettings = () => {
-    try {
-      const stored = localStorage.getItem(SETTINGS_KEY);
-      if (stored)
-        return validateSettings({ ...DEFAULTS, ...JSON.parse(stored) });
-    } catch (e) {
-      console.error('[YTSort] settings load failed:', e);
-    }
-    return { ...DEFAULTS };
-  };
-  // Persist preferences locally; storage failures must never interrupt a playlist operation.
-  const saveSettings = (s) => {
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
-    } catch (e) {
-      console.error('[YTSort] settings save failed:', e);
-    }
-  };
-  let settings = loadSettings();
-
-  // ======================================================================== utils
-  // Resolve after a delay without blocking YouTube's main thread.
-  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  // Produce compact local timestamps for the operation log.
-  const ts = () => {
-    const d = new Date();
-    return [d.getHours(), d.getMinutes(), d.getSeconds()]
-      .map((x) => String(x).padStart(2, '0'))
-      .join(':');
-  };
-
-  // Convert YouTube's MM:SS or HH:MM:SS labels into seconds.
-  const parseDurationText = (text) => {
-    const t = (text || '').trim();
-    if (!/^\d+:\d{1,2}(:\d{1,2})?$/.test(t)) return null; // LIVE / SHORTS / empty → null
-    const parts = t.split(':').reverse();
-    let sec = parseInt(parts[0], 10) || 0;
-    if (parts[1]) sec += (parseInt(parts[1], 10) || 0) * 60;
-    if (parts[2]) sec += (parseInt(parts[2], 10) || 0) * 3600;
-    return sec;
-  };
-  // Format a duration for individual video rows.
-  const fmtDuration = (s) => {
-    if (s === null || s === undefined) return 'N/A';
-    const h = Math.floor(s / 3600),
-      m = Math.floor((s % 3600) / 60),
-      sec = s % 60;
-    return h > 0
-      ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-      : `${m}:${String(sec).padStart(2, '0')}`;
-  };
-  // Format a duration as readable hours, minutes, and seconds for detailed logs.
-  const fmtLong = (s) => {
-    const h = Math.floor(s / 3600),
-      m = Math.floor((s % 3600) / 60),
-      sec = s % 60;
-    return h > 0 ? `${h}h ${m}m ${sec}s` : m > 0 ? `${m}m ${sec}s` : `${sec}s`;
-  };
-  // Format aggregate durations for the compact overview card.
-  const fmtOverviewDuration = (s) => {
-    const h = Math.floor(s / 3600),
-      m = Math.floor((s % 3600) / 60);
-    if (h > 0) return `${h} hr ${m} min`;
-    if (m > 0) return `${m} min`;
-    return `${Math.max(0, s)} sec`;
-  };
-
-  // DOM builder - NEVER use innerHTML: YouTube enforces Trusted Types (TrustedHTML) and any
-  // innerHTML assignment throws. Discovered live 2026-07-18; also safer with hostile titles.
-  const elt = (tag, attrs = {}, ...children) => {
-    const e = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) {
-      if (k === 'class') e.className = v;
-      else if (k === 'text') e.textContent = v;
-      else if (k === 'checked') e.checked = !!v;
-      else if (k === 'value') e.value = v;
-      else e.setAttribute(k, String(v));
-    }
-    for (const c of children)
-      if (c)
-        e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
-    return e;
-  };
-
-  // Poll a predicate; resolves true when it passes, false on timeout or abort.
-  const pollUntil = async (pred, timeoutMs, intervalMs, isAborted) => {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      if (isAborted && isAborted()) return false;
-      let ok = false;
-      try {
-        ok = !!pred();
-      } catch {
-        /* transient DOM churn */
-      }
-      if (ok) return true;
-      if (Date.now() >= deadline) return false;
-      await wait(intervalMs);
-    }
-  };
-
-  // ======================================================================== logging
-  let logEl = null;
-  let statusEl = null;
-  const logEntries = [];
-  const MAX_LOG = 1000;
-
-  // Rebuild the visible log when a newly mounted panel adopts retained entries.
-  const renderLog = () => {
-    if (!logEl) return;
-    logEl.textContent = '';
-    for (const e of logEntries)
-      logEl.appendChild(elt('div', { class: 'yts-log-line', text: e.line }));
-    if (!logEntries.length) logEl.textContent = '[Ready]';
-    logEl.scrollTop = logEl.scrollHeight;
-  };
-  // Write one timestamped message to the console, panel, and tab-local history.
-  const log = (msg) => {
-    const line = `[${ts()}] ${msg}`;
-    console.log(line);
-    logEntries.push({ line });
-    if (logEntries.length > MAX_LOG) logEntries.shift();
-    if (logEl) {
-      // O(1) append instead of rebuilding the whole log each call
-      if (logEntries.length === 1) logEl.textContent = '';
-      logEl.appendChild(elt('div', { class: 'yts-log-line', text: line }));
-      while (logEl.childElementCount > MAX_LOG)
-        logEl.removeChild(logEl.firstChild);
-      logEl.scrollTop = logEl.scrollHeight;
-    }
-    queueSaveLog();
-  };
-  // Update the live-region status without adding a verbose log entry.
-  const setStatus = (msg) => {
-    if (statusEl) statusEl.textContent = msg;
-  };
-  // Reveal the diagnostic log when an operation needs user attention.
-  const showLog = () => {
-    if (logEl) logEl.style.display = 'block';
-    const details = document.querySelector('.yts-tools');
-    if (details && !details.open) details.open = true;
-  };
-
-  // Log persistence. A successful sort auto-refreshes the page, which wiped the log at exactly the
-  // moment you most want it - to see what happened, or to report a failure. Mirror the lines into
-  // sessionStorage (per-tab, survives a reload, gone when the tab closes) and restore them on the
-  // next mount behind a divider, so a run's log outlives the refresh that run triggered.
-  const LOG_KEY = 'ytsort:log';
-  const saveLog = () => {
-    try {
-      sessionStorage.setItem(
-        LOG_KEY,
-        JSON.stringify(logEntries.slice(-MAX_LOG).map((e) => e.line)),
-      );
-    } catch {
-      /* quota / private mode - logging must never break a sort */
-    }
-  };
-  let logSaveTimer = null;
-  // Coalesce rapid updates so large sorts do not write session storage for every move.
-  const queueSaveLog = () => {
-    if (logSaveTimer) return;
-    logSaveTimer = setTimeout(() => {
-      logSaveTimer = null;
-      saveLog();
-    }, 300);
-  };
-  const restoreLog = () => {
-    try {
-      const lines = JSON.parse(sessionStorage.getItem(LOG_KEY) || '[]');
-      if (!Array.isArray(lines) || !lines.length) return;
-      for (const line of lines.slice(-MAX_LOG)) logEntries.push({ line });
-      logEntries.push({
-        line: '──────── above: earlier in this tab, kept across the page refresh ────────',
-      });
-    } catch {
-      /* ignore a corrupt entry */
-    }
-  };
-  // Flush synchronously on the way out so an auto-refresh can't beat the debounce.
-  window.addEventListener('pagehide', saveLog);
-
-  // ======================================================================== network signal
-  // Advisory phantom-move detector: counts the page's own edit_playlist calls. Only consulted
-  // once at least one call has been observed (so DOM-only environments stay silent).
-  const netSignal = { calls: 0, everSeen: false };
-  // Observe YouTube's own reorder requests without changing their behavior.
-  const hookNetwork = () => {
-    try {
-      const origFetch = window.fetch;
-      if (origFetch) {
-        window.fetch = function (...a) {
-          try {
-            const u =
-              typeof a[0] === 'string' ? a[0] : (a[0] && a[0].url) || '';
-            if (u.includes('edit_playlist')) {
-              netSignal.calls++;
-              netSignal.everSeen = true;
-            }
-          } catch {
-            /* never break the page */
-          }
-          return origFetch.apply(this, a);
-        };
-      }
-      const origOpen = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function (m, u, ...rest) {
-        try {
-          if (String(u).includes('edit_playlist')) {
-            netSignal.calls++;
-            netSignal.everSeen = true;
-          }
-        } catch {
-          /* noop */
-        }
-        return origOpen.call(this, m, u, ...rest);
-      };
-    } catch (e) {
-      console.warn('[YTSort] network hook unavailable:', e);
-    }
-  };
-
-  // ======================================================================== adapters
-  // Read YouTube's localized playlist count from either the current or legacy header markup.
-  // All DOM knowledge lives here. entry: { el, handle, id, title, durSec }
-  const readReportedCount = () => {
-    // current camelCase view-model rows, then legacy selectors
-    const texts = [];
-    for (const el of document.querySelectorAll(
-      '.ytContentMetadataViewModelMetadataRow span',
+  // src/core.ts
+  var ids = (a) => a.map((x) => x.key);
+  var same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  function complete(a, reported) {
+    const keys = new Set(ids(a));
+    return (reported === null || a.length === reported) && keys.size === a.length && !keys.has("");
+  }
+  function classify(r, title) {
+    if (r.isPlayable === true) return "";
+    if (r.isPlayable !== false && !r.unplayableText) return "";
+    if (r.isPlayable === false && /^\[?(deleted video|видео удалено|удаленное видео|удалённое видео)\]?$/i.test(
+      title
     ))
-      texts.push(el.textContent);
-    for (const el of document.querySelectorAll(
-      'ytd-playlist-byline-renderer .metadata-stats span, .metadata-stats span.yt-formatted-string',
-    ))
-      texts.push(el.textContent);
-    for (const t of texts) {
-      // locale-tolerant: grouping may be "," "." NBSP or thin space ("1.234 Videos", "1 234 vidéos")
-      const m = (t || '').match(/(\d[\d.,\s  ]*)\s*videos?/i);
-      if (m) {
-        const n = parseInt(m[1].replace(/\D/g, ''), 10);
-        if (Number.isFinite(n)) return n;
-      }
-    }
-    return null;
-  };
-
-  // Return the active playlist identifier, or null outside a playlist route.
-  const currentListId = () =>
-    location.pathname === '/playlist'
-      ? new URLSearchParams(location.search).get('list')
-      : null;
-
-  // Is this playlist reorderable by the current user? Owned/editable playlists expose a "Sort by"
-  // menu that offers a "Manual" option (and render drag handles in Manual mode). Playlists you don't
-  // own have neither, so we say so clearly instead of failing with a confusing error.
-  const playlistIsEditable = () => {
-    const menu = document.querySelector(
-      'yt-sort-filter-sub-menu-renderer, ytd-sort-filter-sub-menu-renderer',
+      return "deleted";
+    if (/private video|приватное видео|личное видео|доступ ограничен/i.test(title))
+      return "private";
+    return "unavailable";
+  }
+  function parseCount(s) {
+    const match = s.match(
+      /(\d[\d.,\s]*)\s*(?:videos?\b|видео|ролик(?:ов|а)?|vidéos?)/i
     );
-    if (menu && /manual/i.test(menu.textContent || '')) return true;
-    if (document.querySelector('ytd-playlist-video-renderer yt-icon#reorder'))
-      return true;
-    return false;
-  };
-
-  // Adapter for the classic Polymer playlist rows that expose drag handles.
-  const PolymerAdapter = {
-    name: 'polymer',
-    present: () => !!document.querySelector('ytd-playlist-video-renderer'),
-    canSort: true,
-    collect() {
-      const scope =
-        document.querySelector('ytd-playlist-video-list-renderer') || document;
-      const out = [];
-      let i = 0;
-      for (const el of scope.querySelectorAll('ytd-playlist-video-renderer')) {
-        const handle = el.querySelector('yt-icon#reorder');
-        const anchor = el.querySelector('a#thumbnail');
-        const idm =
-          anchor && anchor.href
-            ? anchor.href.match(/[?&]v=([A-Za-z0-9_-]+)/)
-            : null;
-        const durEl = anchor && anchor.querySelector('#text');
-        const titleEl = el.querySelector('#video-title');
-        const data = el.data || el.__data || null; // Polymer element data carries setVideoId (playlist-item id)
-        out.push({
-          el,
-          handle,
-          id: idm ? idm[1] : `__idx${i}`,
-          setVideoId:
-            (data &&
-              (data.setVideoId ||
-                (data.playlistVideoRenderer &&
-                  data.playlistVideoRenderer.setVideoId))) ||
-            null,
-          title: titleEl ? titleEl.textContent.trim() : '',
-          durSec: durEl
-            ? parseDurationText(durEl.innerText || durEl.textContent)
-            : null,
-          url: anchor && anchor.href ? anchor.href : '',
-        });
-        i++;
+    return match ? Number(match[1].replace(/\D/g, "")) : null;
+  }
+  function eligible(v, o) {
+    return !v.reason && v.seconds !== null && v.seconds >= o.min && v.seconds <= o.max;
+  }
+  function order(a, o) {
+    const selected = a.filter((v) => eligible(v, o)).sort((a2, b) => (a2.seconds - b.seconds) * (o.desc ? -1 : 1));
+    const fixed = (v) => !eligible(v, o) && (v.seconds === null || v.reason ? o.unknownFixed : o.fixed);
+    const queue = selected.concat(a.filter((v) => !eligible(v, o) && !fixed(v)));
+    let i = 0;
+    return a.map((v) => fixed(v) ? v : queue[i++]);
+  }
+  function restore(a, keys) {
+    const map = new Map(a.map((v) => [v.key, v]));
+    const queue = keys.flatMap((k) => map.get(k) ?? []);
+    const known = new Set(keys);
+    let i = 0;
+    return a.map((v) => known.has(v.key) ? queue[i++] : v);
+  }
+  function moves(before, target) {
+    const index = new Map(before.map((k, i) => [k, i]));
+    if (index.size !== before.length || before.length !== target.length || new Set(target).size !== before.length || target.some((k) => !index.has(k)))
+      throw Error("changed");
+    const seq = target.map((k) => index.get(k));
+    const tails = [], prev = [];
+    seq.forEach((x, i) => {
+      let l = 0, r = tails.length;
+      while (l < r) {
+        const m = l + r >> 1;
+        if (seq[tails[m]] < x) l = m + 1;
+        else r = m;
       }
-      return out;
-    },
-    manualSortActive() {
-      const h = document.querySelector(
-        'ytd-playlist-video-renderer yt-icon#reorder',
-      );
-      if (!h) return null;
-      return h.offsetParent !== null && getComputedStyle(h).display !== 'none';
-    },
-    reportedCount: readReportedCount,
-  };
-
-  // Adapter for YouTube's newer lockup cards, which can be inspected but not dragged.
-  const LockupAdapter = {
-    name: 'lockup',
-    present: () => !!document.querySelector('yt-lockup-view-model'),
-    canSort: false, // no reorder affordance exists in this view (2026-07 capture)
-    collect() {
-      const out = [];
-      let i = 0;
-      for (const el of document.querySelectorAll('yt-lockup-view-model')) {
-        const badge = el.querySelector('badge-shape');
-        const titleEl = el.querySelector(
-          'h3.ytLockupMetadataViewModelHeadingReset a, a.ytLockupMetadataViewModelTitle, h3',
-        );
-        const anchor = el.querySelector('a');
-        const idm =
-          anchor && anchor.href
-            ? anchor.href.match(/[?&]v=([A-Za-z0-9_-]+)/)
-            : null;
-        out.push({
-          el,
-          handle: null,
-          id: idm ? idm[1] : `__idx${i}`,
-          title: titleEl ? titleEl.textContent.trim() : '',
-          durSec: badge ? parseDurationText(badge.textContent) : null,
-          url: anchor && anchor.href ? anchor.href : '',
-        });
-        i++;
-      }
-      return out;
-    },
-    manualSortActive: () => null,
-    reportedCount: readReportedCount,
-  };
-
-  // Select the first adapter that recognizes the playlist markup currently on screen.
-  const detectAdapter = () => {
-    if (PolymerAdapter.present()) return PolymerAdapter;
-    if (LockupAdapter.present()) return LockupAdapter;
-    return null;
-  };
-
-  // ======================================================================== ordering planner
-  // Calculate a comparable duration while pushing excluded or unknown entries to the end.
-  const sortKey = (entry, s) => {
-    const passes = !s.filterEnabled
-      ? true
-      : entry.durSec === null
-        ? false
-        : entry.durSec >= s.filterMinSec && entry.durSec <= s.filterMaxSec;
-    if (!passes || entry.durSec === null)
-      return s.sortMode === 'asc' ? SENTINEL_LAST : -1;
-    return entry.durSec;
-  };
-  // Build a deterministic target order without mutating the collected entries.
-  const planOrder = (entries, s) => {
-    const keyed = entries.map((e, i) => ({ e, key: sortKey(e, s), i }));
-    keyed.sort((a, b) => {
-      if (a.key !== b.key)
-        return s.sortMode === 'asc' ? a.key - b.key : b.key - a.key;
-      if (a.e.title && b.e.title) return a.e.title.localeCompare(b.e.title);
-      return 0; // stable sort preserves relative order
+      prev[i] = tails[l - 1] ?? -1;
+      tails[l] = i;
     });
-    return keyed.map((k) => k.e);
-  };
-  // Count positions whose current video differs from the planned video.
-  const misplacedCount = (entries, target) => {
-    let bad = 0;
-    for (let i = 0; i < target.length; i++)
-      if (entries[i] && entries[i].id !== target[i].id) bad++;
-    return bad;
-  };
+    const keep = /* @__PURE__ */ new Set();
+    for (let i = tails.at(-1) ?? -1; i >= 0; i = prev[i]) keep.add(i);
+    return target.flatMap(
+      (k, i) => keep.has(i) ? [] : [
+        {
+          action: "ACTION_MOVE_VIDEO_AFTER",
+          setVideoId: k,
+          ...i ? { movedSetVideoIdPredecessor: target[i - 1] } : {}
+        }
+      ]
+    );
+  }
+  function duplicates(a) {
+    const seen = /* @__PURE__ */ new Set(), out = /* @__PURE__ */ new Set();
+    for (const v of a)
+      if (v.id && !v.reason) {
+        if (seen.has(v.id)) out.add(v.id);
+        seen.add(v.id);
+      }
+    return a.filter((v) => out.has(v.id) && !v.reason);
+  }
+  function stats(a) {
+    const times = a.flatMap((v) => v.reason || v.seconds === null ? [] : [v.seconds]).sort((x, y) => x - y);
+    const n = times.length, total = times.reduce((x, y) => x + y, 0);
+    const bins = [0, 0, 0, 0, 0];
+    for (const t of times)
+      bins[t < 300 ? 0 : t < 900 ? 1 : t < 1800 ? 2 : t < 3600 ? 3 : 4]++;
+    return {
+      n,
+      total,
+      avg: n ? Math.round(total / n) : 0,
+      median: n ? Math.round((times[n - 1 >> 1] + times[n >> 1]) / 2) : 0,
+      min: times[0],
+      max: times.at(-1),
+      bins
+    };
+  }
+  function clock(s) {
+    return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+  function serialize(a, format, list) {
+    const date = (/* @__PURE__ */ new Date()).toISOString();
+    const rows = a.map((v, i) => ({
+      ...v,
+      position: i + 1,
+      url: v.id ? "https://www.youtube.com/watch?v=" + encodeURIComponent(v.id) : ""
+    }));
+    if (format === "json") return JSON.stringify({ list, date, rows }, null, 2);
+    if (format === "csv") {
+      const cell = (x) => {
+        let s = String(x ?? "");
+        if (/^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(s)) s = "'" + s;
+        return '"' + s.replaceAll('"', '""') + '"';
+      };
+      return "\uFEFFPosition,Title,Channel,Duration,Seconds,URL,Availability,Reason,Exported\r\n" + rows.map(
+        (v) => [
+          v.position,
+          v.title,
+          v.channel,
+          v.seconds === null ? "" : clock(v.seconds),
+          v.seconds,
+          v.url,
+          v.reason ? "unavailable" : "available",
+          v.reason,
+          date
+        ].map(cell).join(",")
+      ).join("\r\n");
+    }
+    return rows.map(
+      (v) => format === "txt" ? v.url : format === "md" ? "- [" + v.title.replace(/[\\[\]<>]/g, "\\$&").replace(/[\r\n]/g, " ") + "](" + v.url + ")" : v.title + " " + v.url
+    ).join("\n");
+  }
 
-  // ======================================================================== InnerTube API engine
-  // Reorders via YouTube's own edit_playlist endpoint - no DOM drags, no viewport constraints,
-  // no lazy-load fighting. Requires: playlist-item ids (setVideoId), an INNERTUBE_CONTEXT, and
-  // page-context SAPISIDHASH auth. Verification reads server truth from a fresh page fetch.
-  const YtApi = {
-    // The API path is usable only when YouTube exposed its request context to the page.
-    available() {
-      const d = pageWin.ytcfg && pageWin.ytcfg.data_;
-      return !!(d && d.INNERTUBE_CONTEXT);
-    },
-    // Build the authorization value YouTube expects from the signed-in session cookie.
-    async sapisidHash() {
-      const get = (n) =>
-        (
-          document.cookie.split('; ').find((c) => c.startsWith(n + '=')) || ''
-        ).split('=')[1];
-      const sapisid =
-        get('SAPISID') || get('__Secure-3PAPISID') || get('__Secure-1PAPISID');
-      if (!sapisid) return null;
-      const t = Math.floor(Date.now() / 1000);
-      const origin = 'https://www.youtube.com';
-      const buf = await crypto.subtle.digest(
-        'SHA-1',
-        new TextEncoder().encode(`${t} ${sapisid} ${origin}`),
-      );
-      const hex = [...new Uint8Array(buf)]
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-      return `SAPISIDHASH ${t}_${hex}`;
-    },
-    // Parse initial page data from fetched HTML, falling back to the live page object.
-    extractInitialData(html) {
-      const m =
-        html.match(/ytInitialData\s*=\s*(\{.*?\});<\/script>/s) ||
-        html.match(/ytInitialData"?\]?\s*=\s*(\{.*?\});/s);
-      try {
-        return m ? JSON.parse(m[1]) : pageWin.ytInitialData || null;
-      } catch {
-        return null;
+  // src/youtube.ts
+  async function sapisidHash() {
+    const get2 = (n) => (document.cookie.split("; ").find((c) => c.startsWith(n + "=")) || "").split("=")[1];
+    const sapisid = get2("SAPISID") || get2("__Secure-3PAPISID") || get2("__Secure-1PAPISID");
+    if (!sapisid) return null;
+    const t = Math.floor(Date.now() / 1e3);
+    const origin = "https://www.youtube.com";
+    const buf = await crypto.subtle.digest(
+      "SHA-1",
+      new TextEncoder().encode(`${t} ${sapisid} ${origin}`)
+    );
+    const hex = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `SAPISIDHASH ${t}_${hex}`;
+  }
+  var listId = () => location.pathname === "/playlist" ? new URLSearchParams(location.search).get("list") : null;
+  function config(rows = false) {
+    const node = document.createElement("span");
+    node.hidden = true;
+    if (rows) node.dataset.rows = "1";
+    document.documentElement.append(node);
+    node.dispatchEvent(new Event("yt-sort:context", { bubbles: true }));
+    node.remove();
+    if (node.textContent) return JSON.parse(node.textContent);
+    const data = window.ytcfg?.data_;
+    return {
+      context: data?.INNERTUBE_CONTEXT,
+      key: data?.INNERTUBE_API_KEY,
+      account: data?.SESSION_INDEX,
+      rows: rows ? Array.from(
+        document.querySelectorAll("ytd-playlist-video-renderer"),
+        (e) => e.data?.setVideoId
+      ) : []
+    };
+  }
+  function count() {
+    for (const el2 of document.querySelectorAll(
+      ".ytContentMetadataViewModelMetadataRow span,.metadata-stats span,ytd-playlist-header-renderer #stats span"
+    )) {
+      const n = parseCount(el2.textContent ?? "");
+      if (n !== null) return n;
+    }
+    return null;
+  }
+  function check(list, signal) {
+    if (signal.aborted || listId() !== list) throw Error("stop");
+  }
+  function pause(ms, signal) {
+    return new Promise((ok, fail) => {
+      if (signal.aborted) return fail(Error("stop"));
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", abort);
+        ok();
+      }, ms);
+      function abort() {
+        clearTimeout(timer);
+        fail(Error("stop"));
       }
-    },
-    // Token nesting varies across YouTube layouts, so search the response subtree recursively.
-    findToken(x) {
-      if (!x || typeof x !== 'object') return null;
-      if (x.continuationCommand && x.continuationCommand.token)
-        return x.continuationCommand.token;
-      for (const k in x) {
-        const t = this.findToken(x[k]);
-        if (t) return t;
-      }
-      return null;
-    },
-    // Harvest playlistVideoRenderer items AND the video-list continuation token. CRITICAL: a
-    // playlist page can have MULTIPLE continuationItemRenderers (video list + related sections);
-    // the RIGHT token is the one that is a SIBLING of the playlistVideoRenderer items. Grabbing any
-    // continuationItemRenderer (e.g. a related-playlists section) yields a token YouTube answers
-    // with an empty page, so only 100 videos ever load. (Live-confirmed bug, 2026-07-18.)
-    harvest(root, items) {
-      let token = null;
-      // Scan a sibling array for the continuation token that sits WITH the video items
-      // (see the CRITICAL note above harvest()). Returns the token, or null if this
-      // array isn't the right one.
-      const findSiblingToken = (arr) => {
-        let hasVideos = false,
-          sibToken = null;
-        for (const el of arr) {
-          if (el && el.playlistVideoRenderer) hasVideos = true;
-          if (el && el.continuationItemRenderer) {
-            const t = this.findToken(el.continuationItemRenderer);
-            if (t) sibToken = t;
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+  var textOf = (o) => String(
+    o?.simpleText ?? o?.runs?.map((r) => r.text).join("") ?? ""
+  ).trim();
+  function harvest(root, out) {
+    let token = "", recognized = false, reported = null;
+    function walk(o) {
+      if (!o || typeof o !== "object") return;
+      if (o.playlistHeaderRenderer)
+        reported = parseCount(textOf(o.playlistHeaderRenderer.numVideosText));
+      if (o.playlistVideoListRenderer) recognized = true;
+      if (Array.isArray(o) && o.some((r) => r?.playlistVideoRenderer)) {
+        recognized = true;
+        for (const entry of o) {
+          const r = entry?.playlistVideoRenderer;
+          if (entry?.continuationItemRenderer) {
+            const item = entry.continuationItemRenderer;
+            token = item.continuationEndpoint?.continuationCommand?.token || item.button?.buttonRenderer?.command?.continuationCommand?.token;
+            if (!token) throw Error("partial");
           }
+          if (!r) continue;
+          const title = textOf(r.title);
+          out.push({
+            title,
+            channel: textOf(r.shortBylineText || r.longBylineText),
+            id: r.videoId || "",
+            key: r.setVideoId || "",
+            reason: classify(r, title),
+            seconds: r.isLive || r.isUpcoming || r.upcomingEventData || r.thumbnailOverlays?.some(
+              (o2) => ["LIVE", "UPCOMING"].includes(
+                o2.thumbnailOverlayTimeStatusRenderer?.style
+              )
+            ) ? null : /^\d+$/.test(String(r.lengthSeconds)) ? Number(r.lengthSeconds) : null
+          });
         }
-        return hasVideos && sibToken ? sibToken : null;
-      };
-      const pushVideoItem = (r) => {
-        const title =
-          (r.title &&
-            (r.title.simpleText ||
-              (r.title.runs && r.title.runs.map((x) => x.text).join('')))) ||
-          '';
-        const statusTitle = title.trim().replace(/^\[\s*|\s*\]$/g, '');
-        let durSec = r.lengthSeconds ? parseInt(r.lengthSeconds, 10) : null;
-        if (!Number.isFinite(durSec)) durSec = null;
-        const unavailable =
-          r.isPlayable === false ||
-          !!r.unplayableText ||
-          /^(deleted|private|unavailable) video$/i.test(statusTitle);
-        let unavailableReason = '';
-        if (/deleted/i.test(statusTitle)) unavailableReason = 'Deleted';
-        else if (/private/i.test(statusTitle)) unavailableReason = 'Private';
-        else if (unavailable) unavailableReason = 'Unavailable';
-        items.push({
-          id: r.videoId || `__set_${r.setVideoId}`,
-          setVideoId: r.setVideoId || null,
-          title,
-          durSec,
-          unavailable,
-          unavailableReason,
-        });
-      };
-      const walk = (o) => {
-        if (!o || typeof o !== 'object') return;
-        if (Array.isArray(o)) {
-          const sibToken = findSiblingToken(o);
-          if (sibToken) token = sibToken; // only trust a token that sits WITH the videos
-          for (const el of o) walk(el);
-          return;
-        }
-        if (
-          o.playlistVideoRenderer &&
-          (o.playlistVideoRenderer.videoId ||
-            o.playlistVideoRenderer.setVideoId)
-        ) {
-          pushVideoItem(o.playlistVideoRenderer);
-          return;
-        }
-        for (const k in o) walk(o[k]);
-      };
-      walk(root);
-      return token;
-    },
-    // Read the FULL item list (id, setVideoId, title, durSec), including entries YouTube hides
-    // from the normal playlist page. The regular page response omits private/deleted/blocked
-    // videos entirely, so checking isPlayable on that response can incorrectly report zero.
-    // `params: wgYCCAA=` is YouTube's own "Show unavailable videos" browse mode.
-    async fetchServerItems(listId) {
-      const context = pageWin.ytcfg.data_.INNERTUBE_CONTEXT;
-      const key = pageWin.ytcfg.data_.INNERTUBE_API_KEY;
-      const auth = await this.sapisidHash();
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-Origin': 'https://www.youtube.com',
-      };
-      if (auth) headers.Authorization = auth;
-      let data = null;
-      try {
-        const res = await fetch(
-          'https://www.youtube.com/youtubei/v1/browse' +
-            (key ? `?key=${key}` : '?prettyPrint=false'),
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers,
-            body: JSON.stringify({
-              context,
-              browseId: `VL${listId}`,
-              params: 'wgYCCAA=',
-            }),
-          },
-        );
-        if (!res.ok) return null;
-        data = await res.json();
-      } catch {
-        return null;
+        return;
       }
-      if (!data) return null;
+      for (const child of Object.values(o)) walk(child);
+    }
+    walk(root);
+    if (!recognized) throw Error("partial");
+    return { token, reported };
+  }
+  async function request(list, signal, body, write = false) {
+    const { context, key, account } = config();
+    if (!context) throw Error("offline");
+    const auth = await sapisidHash();
+    if (write && !auth) throw Error("login");
+    check(list, signal);
+    const url = "https://www.youtube.com/youtubei/v1/browse" + (write ? "/edit_playlist" : "") + "?prettyPrint=false" + (key ? "&key=" + encodeURIComponent(key) : "");
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Origin": location.origin
+    };
+    if (auth) headers.Authorization = auth;
+    if (account != null) headers["X-Goog-AuthUser"] = String(account);
+    const res = await fetch(url, {
+      credentials: "include",
+      method: "POST",
+      headers,
+      body: JSON.stringify({ context, ...body }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(25e3)])
+    });
+    if (res.status === 429) throw Error("limit");
+    if (!res.ok) throw Error(write ? "rejected" : "offline");
+    const json = await res.json();
+    if (json.error || write && json.status && json.status !== "STATUS_SUCCEEDED")
+      throw Error("rejected");
+    return json;
+  }
+  var send = (list, signal, actions) => request(list, signal, { playlistId: list, actions }, true);
+  async function read(list, signal, afterDelete = false) {
+    const out = [], seen = /* @__PURE__ */ new Set();
+    let token = "", reported = null;
+    do {
+      if (seen.has(token) || seen.size > 100) throw Error("partial");
+      seen.add(token);
+      const page = await request(
+        list,
+        signal,
+        token ? { continuation: token } : { browseId: "VL" + list, params: "wgYCCAA=" }
+      );
+      const before = out.length, part = harvest(page, out);
+      if (before && before === out.length) throw Error("partial");
+      reported ??= part.reported;
+      token = part.token;
+    } while (token);
+    check(list, signal);
+    const expected = reported ?? (afterDelete ? null : count());
+    if (expected !== null && out.length !== expected) throw Error("partial");
+    return out;
+  }
+  function assertWritable(a) {
+    if (!complete(a, null)) throw Error("partial");
+  }
 
-      const items = [];
-      let token = this.harvest(data, items);
-      let guard = 0,
-        truncated = false;
-      while (token && guard < 80) {
-        guard++;
-        let cjson = null;
-        try {
-          const cres = await fetch(
-            'https://www.youtube.com/youtubei/v1/browse' +
-              (key ? `?key=${key}` : '?prettyPrint=false'),
-            {
-              method: 'POST',
-              credentials: 'include',
-              headers,
-              body: JSON.stringify({ context, continuation: token }),
-            },
-          );
-          if (!cres.ok) {
-            truncated = true;
-            break;
-          } // a failed continuation = incomplete list
-          cjson = await cres.json();
-        } catch {
-          truncated = true;
-          break;
-        }
-        const nextToken = this.harvest(cjson, items);
-        if (nextToken === token) {
-          truncated = true;
-          break;
-        } // stuck: didn't advance
-        token = nextToken;
-      }
-      if (guard >= 80 && token) truncated = true; // hit the page cap with more to read
-      // truncated marks a list that is NOT known-complete - callers must not treat it as authoritative
-      items.truncated = truncated;
-      return items;
-    },
-    // Send a batch of actions in one edit_playlist request. The server applies dependent moves
-    // sequentially, making the request rather than each individual move the main unit of cost.
-    async sendActions(listId, context, actions) {
-      const auth = await this.sapisidHash();
-      if (!auth) return { ok: false, error: 'no-sapisid' };
-      const t0 = Date.now();
-      let res;
-      try {
-        res = await fetch(
-          'https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false',
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: auth,
-              'X-Origin': 'https://www.youtube.com',
-            },
-            body: JSON.stringify({ context, playlistId: listId, actions }),
-          },
-        );
-      } catch (e) {
-        return {
-          ok: false,
-          error: 'network: ' + (e && e.message ? e.message : e),
-        };
-      }
-      let j = null;
-      try {
-        j = await res.json();
-      } catch {
-        /* non-json */
-      }
-      const succeeded =
-        res.ok && (!j || !j.status || j.status === 'STATUS_SUCCEEDED');
-      return {
-        ok: succeeded,
-        ms: Date.now() - t0,
-        httpStatus: res.status,
-        apiStatus: j && j.status,
-        error: !succeeded
-          ? (j && j.error && (j.error.message || j.error)) ||
-            'http ' + res.status
-          : null,
-      };
-    },
-  };
-
-  // ======================================================================== drag fallback
-  // Dispatch one mouse event with the coordinates used by YouTube's reorder handlers.
-  const fireMouse = (type, elem, cx, cy) => {
+  // src/dom.ts
+  var fireMouse = (type, elem, cx, cy) => {
     elem.dispatchEvent(
       new MouseEvent(type, {
         view: window,
         bubbles: true,
         cancelable: true,
         clientX: cx,
-        clientY: cy,
-      }),
+        clientY: cy
+      })
     );
   };
-  // Reproduce the full pointer and drag event sequence between two playlist handles.
-  const simulateDrag = (elemDrag, elemDrop) => {
+  var simulateDrag = (elemDrag, elemDrop) => {
     let p = elemDrag.getBoundingClientRect();
-    const c1x = Math.floor((p.left + p.right) / 2),
-      c1y = Math.floor((p.top + p.bottom) / 2);
+    const c1x = Math.floor((p.left + p.right) / 2), c1y = Math.floor((p.top + p.bottom) / 2);
     p = elemDrop.getBoundingClientRect();
-    const c2x = Math.floor((p.left + p.right) / 2),
-      c2y = Math.floor((p.top + p.bottom) / 2);
-    fireMouse('mousemove', elemDrag, c1x, c1y);
-    fireMouse('mouseenter', elemDrag, c1x, c1y);
-    fireMouse('mouseover', elemDrag, c1x, c1y);
-    fireMouse('mousedown', elemDrag, c1x, c1y);
-    fireMouse('dragstart', elemDrag, c1x, c1y);
-    fireMouse('drag', elemDrag, c1x, c1y);
-    fireMouse('mousemove', elemDrag, c1x, c1y);
-    fireMouse('drag', elemDrag, c2x, c2y);
-    fireMouse('mousemove', elemDrop, c2x, c2y);
-    fireMouse('mouseenter', elemDrop, c2x, c2y);
-    fireMouse('dragenter', elemDrop, c2x, c2y);
-    fireMouse('mouseover', elemDrop, c2x, c2y);
-    fireMouse('dragover', elemDrop, c2x, c2y);
-    fireMouse('drop', elemDrop, c2x, c2y);
-    fireMouse('dragend', elemDrag, c2x, c2y);
-    fireMouse('mouseup', elemDrag, c2x, c2y);
+    const c2x = Math.floor((p.left + p.right) / 2), c2y = Math.floor((p.top + p.bottom) / 2);
+    fireMouse("mousemove", elemDrag, c1x, c1y);
+    fireMouse("mouseenter", elemDrag, c1x, c1y);
+    fireMouse("mouseover", elemDrag, c1x, c1y);
+    fireMouse("mousedown", elemDrag, c1x, c1y);
+    fireMouse("dragstart", elemDrag, c1x, c1y);
+    fireMouse("drag", elemDrag, c1x, c1y);
+    fireMouse("mousemove", elemDrag, c1x, c1y);
+    fireMouse("drag", elemDrag, c2x, c2y);
+    fireMouse("mousemove", elemDrop, c2x, c2y);
+    fireMouse("mouseenter", elemDrop, c2x, c2y);
+    fireMouse("dragenter", elemDrop, c2x, c2y);
+    fireMouse("mouseover", elemDrop, c2x, c2y);
+    fireMouse("dragover", elemDrop, c2x, c2y);
+    fireMouse("drop", elemDrop, c2x, c2y);
+    fireMouse("dragend", elemDrag, c2x, c2y);
+    fireMouse("mouseup", elemDrag, c2x, c2y);
   };
-
-  // ======================================================================== loading engine
-  // Move the page viewport to trigger YouTube's lazy playlist renderer.
-  const scrollToBottom = () => {
-    const se = document.scrollingElement;
-    if (se) se.scrollTop = se.scrollHeight;
+  var isVisible = (el2) => {
+    if (!el2 || !el2.isConnected || !el2.getClientRects().length) return false;
+    const style = getComputedStyle(el2);
+    return style.display !== "none" && style.visibility !== "hidden";
   };
-  // Restore the playlist header and controls after background collection.
-  const scrollToTop = () => {
-    const se = document.scrollingElement;
-    if (se) se.scrollTop = 0;
-  };
-
-  // Loads until no growth for 3 stable checks (or reported count reached). Poll-based, no fixed sleeps.
-  const loadAll = async (adapter, run, reported) => {
-    let entries = adapter.collect();
-    let stable = 0,
-      guard = 0;
-    while (!run.stopRequested && stable < 3 && guard < 80) {
-      const before = entries.length;
-      if (reported !== null && before >= reported) break;
-      scrollToBottom();
-      const grew = await pollUntil(
-        () => adapter.collect().length > before,
-        run.pacing * 6,
-        Math.max(100, run.pacing / 2),
-        () => run.stopRequested,
-      );
-      entries = adapter.collect();
-      if (grew && entries.length > before) {
-        stable = 0;
-        log(
-          `Loaded ${entries.length}${reported ? ' / ' + reported : ''} videos…`,
-        );
-      } else stable++;
-      guard++;
-    }
-    scrollToTop();
-    await wait(Math.max(120, run.pacing / 3));
-    return adapter.collect();
-  };
-
-  // ======================================================================== sort controller
-  // Only one SortRun may own the playlist at a time.
-  let activeRun = null;
-
-  // Encapsulates one cancellable sort and freezes all settings used by that run.
-  class SortRun {
-    constructor(adapter, s) {
-      this.adapter = adapter;
-      this.s = { ...s }; // Per-run copy prevents settings changes from altering active work.
-      this.pacing = this.s.pacing;
-      this.stopRequested = false;
-      this.moves = 0;
-      this.phantomSuspects = 0;
-      this.listId = currentListId(); // the playlist this run belongs to - re-checked every iteration
-    }
-    // Request cooperative cancellation at the next safe boundary.
-    stop() {
-      this.stopRequested = true;
-    }
-    // Wait in short slices so the Stop button can preempt settling delays.
-    async waitAbortable(ms) {
-      const end = Date.now() + ms;
-      while (Date.now() < end && !this.stopRequested)
-        await wait(Math.min(60, end - Date.now()));
-    }
-    // After an API sort the reorder is on YouTube's servers but the on-screen list is still the old
-    // order - refresh so the user sees the result. The hostname guard prevents reloads in local
-    // development pages.
-    maybeReload() {
-      if (
-        this.s.reloadAfterSort &&
-        /(^|\.)youtube\.com$/i.test(location.hostname)
-      ) {
-        log('🔄 Refreshing the page to show the sorted order…');
-        setTimeout(() => {
-          try {
-            location.reload();
-          } catch {
-            /* ignore */
-          }
-        }, 1500);
-      }
-    }
-
-    // ---- engine selection: API is primary when available (instant, no DOM), drag is fallback ----
-    // API engine sorts the WHOLE server playlist, so it only applies to scope 'all' (even when
-    // explicitly requested). scope 'loaded' always uses the DOM drag engine.
-    // Returns a terminal result if the API engine ran (success or failure); null to fall through
-    // to the drag engine (never attempted, or attempted and not viable for this playlist).
-    async tryApiEngine() {
-      const { s } = this;
-      const apiReachable = YtApi.available();
-      const wantApi =
-        s.scope === 'all' &&
-        this.listId &&
-        (s.engine === 'api' || (s.engine === 'auto' && apiReachable));
-      // Explain why auto mode chose the slower fallback when the page API is unavailable.
-      if (
-        !apiReachable &&
-        s.engine === 'auto' &&
-        s.scope === 'all' &&
-        this.listId
-      ) {
-        log(
-          "⚠️ YouTube's API context (ytcfg) isn't reachable, so sorting will use the slower drag-and-drop fallback. Reload the playlist or reinstall the extension if this keeps happening.",
-        );
-      }
-      if (!wantApi) return null;
-      if (!apiReachable)
-        return this.fail(
-          '❌ Sort failed: API engine requested but INNERTUBE_CONTEXT is unavailable on this page.',
-        );
-      const apiResult = await this.executeApi();
-      if (apiResult) return apiResult; // null → API not viable (e.g. no setVideoIds); fall through to drag
-      log(
-        'ℹ️ API engine unavailable for this playlist - falling back to drag engine.',
-      );
-      return null;
-    }
-
-    // ---- load phase + preconditions ----
-    // Returns { result } when the run is already terminal (fail/cancelled/already-sorted), or
-    // { entries, totalPlanned } to continue into the move loop.
-    async loadAndPlan(adapter, reported) {
-      const { s } = this;
-      let entries =
-        s.scope === 'all'
-          ? await loadAll(adapter, this, reported)
-          : adapter.collect();
-      if (this.stopRequested) return { result: this.cancelled() };
-      if (entries.length === 0) {
-        return {
-          result: this.fail(
-            `Cannot sort: found 0 videos on this page (adapter: ${adapter.name}). Nothing was changed.`,
-          ),
-        };
-      }
-
-      if (!adapter.canSort) {
-        return {
-          result: this.fail(
-            `Cannot sort: this playlist view (${adapter.name} layout) has no reorder handles. The playlist overview and CSV export still work. Nothing was changed.`,
-          ),
-        };
-      }
-      const manual = adapter.manualSortActive();
-      if (manual === false) {
-        return {
-          result: this.fail(
-            'Cannot sort: drag handles are hidden because the playlist "Sort by" is not set to Manual. Switch it to Manual and try again. Nothing was changed.',
-          ),
-        };
-      }
-      const missing =
-        reported !== null ? Math.max(0, reported - entries.length) : 0;
-      if (reported !== null && missing > 0) {
-        const allowed = Math.ceil((s.tolerancePct / 100) * reported);
-        if (missing > allowed) {
-          return {
-            result: this.fail(
-              `❌ Sort failed: only ${entries.length} of ${reported} reported videos loaded (missing ${missing}, tolerance allows ${allowed}). Increase tolerance in Settings or retry. Nothing was sorted.`,
-            ),
-          };
-        }
-        log(
-          `⚠️ Proceeding with ${entries.length} of ${reported} reported videos (${missing} unavailable/not loaded, within ${s.tolerancePct}% tolerance).`,
-        );
-      }
-
-      const totalPlanned = misplacedCount(entries, planOrder(entries, s));
-      log(`📊 ${entries.length} videos loaded, ~${totalPlanned} moves needed.`);
-      if (totalPlanned === 0) {
-        log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        log('✅ Sort complete! Playlist was already in order (0 moves).');
-        setStatus('Done · already in order');
-        return { result: { ok: true, moves: 0 } };
-      }
-
-      return { entries, totalPlanned };
-    }
-
-    // Guard checks re-run every loop iteration: identity, sort-mode, and the two move caps.
-    // Returns a terminal result to stop the run; null to continue.
-    loopGuardFailure(adapter, moveCap) {
-      const { s } = this;
-      if (this.stopRequested) return this.cancelled();
-      // identity + precondition re-checks: SPA navigation mid-run must never sort another playlist
-      if (currentListId() !== this.listId) {
-        return this.fail(
-          `❌ Sort failed: the page navigated away from the playlist mid-sort (${this.listId} → ${currentListId() || 'not a playlist'}). ${this.moves} verified moves were applied before stopping. Nothing on the new page was touched.`,
-        );
-      }
-      if (adapter.manualSortActive() === false) {
-        return this.fail(
-          `❌ Sort failed: the playlist "Sort by" left Manual mode mid-run - drag handles are hidden. Switch back to Manual and run Sort again. ${this.moves} verified moves were applied.`,
-        );
-      }
-      if (s.maxMovesPerRun > 0 && this.moves >= s.maxMovesPerRun) {
-        log(
-          `Sort stopped: move cap ${s.maxMovesPerRun} reached (test mode). ${this.moves} verified moves applied.`,
-        );
-        setStatus('Stopped at move cap');
-        return { ok: false, capped: true, moves: this.moves };
-      }
-      if (this.moves >= moveCap) {
-        return this.fail(
-          `❌ Sort failed: exceeded the safety bound of ${moveCap} moves without converging - aborting to avoid a livelock. ${this.moves} moves were applied; verify the playlist manually.`,
-        );
-      }
-      return null;
-    }
-
-    // Re-collects the DOM each iteration and recovers from a mid-sort collapse (lazy unload).
-    // Returns { result } to stop the run; { entries } to continue with the fresh list.
-    async refreshEntriesForLoop(adapter, maxSeen, reported) {
-      const { s } = this;
-      let entries = adapter.collect();
-      // list collapsed mid-sort (lazy unload)? confirm it is not a transient render dip first
-      if (s.scope === 'all' && entries.length < maxSeen.n) {
-        await this.waitAbortable(Math.max(200, this.pacing / 2));
-        entries = adapter.collect();
-      }
-      if (s.scope === 'all' && entries.length < maxSeen.n) {
-        log(
-          `⚠️ List collapsed to ${entries.length}/${maxSeen.n} - re-loading…`,
-        );
-        entries = await loadAll(adapter, this, reported);
-        if (this.stopRequested) return { result: this.cancelled() };
-        if (entries.length < maxSeen.n) {
-          const allowed = Math.ceil((s.tolerancePct / 100) * maxSeen.n);
-          if (maxSeen.n - entries.length > allowed) {
-            return {
-              result: this.fail(
-                `❌ Sort failed: playlist collapsed to ${entries.length} of ${maxSeen.n} loaded videos and would not re-load (tolerance ${allowed}). ${this.moves} moves were applied before the failure.`,
-              ),
-            };
-          }
-          log(
-            `⚠️ Continuing with ${entries.length} of ${maxSeen.n} (within tolerance).`,
-          );
-          maxSeen.n = entries.length;
-        }
-      }
-      if (entries.length > maxSeen.n) {
-        maxSeen.n = entries.length;
-      }
-      return { entries };
-    }
-
-    // ---- move loop: one VERIFIED move per iteration, replanned from fresh DOM ----
-    // Returns a terminal result on fail/cancel/cap; null once the list is fully ordered.
-    async runMoveLoop(adapter, entries, reported, totalPlanned) {
-      const { s } = this;
-      const maxSeen = { n: entries.length };
-      let moveCap = entries.length * 3 + 20; // grows with maxSeen (late-loading playlists)
-
-      for (;;) {
-        const guardFail = this.loopGuardFailure(adapter, moveCap);
-        if (guardFail) return guardFail;
-
-        const refreshed = await this.refreshEntriesForLoop(
-          adapter,
-          maxSeen,
-          reported,
-        );
-        if (refreshed.result) return refreshed.result;
-        entries = refreshed.entries;
-        moveCap = Math.max(moveCap, maxSeen.n * 3 + 20); // no-op unless maxSeen just grew
-
-        const target = planOrder(entries, s);
-        let j = 0;
-        while (
-          j < target.length &&
-          entries[j] &&
-          entries[j].id === target[j].id
-        )
-          j++;
-        if (j >= target.length) break; // fully ordered
-
-        const wantId = target[j].id;
-        const srcIdx = entries.findIndex((e) => e.id === wantId);
-        if (srcIdx === -1 || !entries[srcIdx].handle || !entries[j].handle) {
-          return this.fail(
-            `❌ Sort failed: lost track of video "${target[j].title}" (or its drag handle) while sorting. ${this.moves} moves were applied.`,
-          );
-        }
-
-        const ok = await this.verifiedMove(entries[srcIdx], j, wantId);
-        if (ok) this.moves++; // count BEFORE the stop-check so a cancel report reflects DOM reality
-        if (this.stopRequested) return this.cancelled();
-        if (!ok) {
-          return this.fail(
-            `❌ Sort failed: the move for "${target[j].title}" did not apply after 3 attempts - YouTube is not accepting reorders right now (wrong sort mode, throttling, or a layout change). ${this.moves} verified moves were applied before stopping.`,
-          );
-        }
-        log(
-          `🔄 Moved "${target[j].title.slice(0, 40)}" → #${j + 1}  (${this.moves}/~${totalPlanned})`,
-        );
-        setStatus(`Sorting · ${this.moves} of ~${totalPlanned}`);
-        await this.waitAbortable(Math.max(80, this.pacing / 4)); // brief settle; correctness comes from verification, not waiting
-      }
-
-      return null;
-    }
-
-    // ---- final verification pass (truth-only reporting) ----
-    finalVerify(adapter, reported, startNetCalls) {
-      const finalEntries = adapter.collect();
-      const bad = misplacedCount(finalEntries, planOrder(finalEntries, this.s));
-      scrollToTop();
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      if (bad === 0) {
-        const netMoves = netSignal.calls - startNetCalls;
-        log(
-          `✅ Sort complete! ${this.moves} moves applied and re-verified in final order (${finalEntries.length} videos${reported !== null && finalEntries.length < reported ? ` of ${reported} reported - the rest are unavailable/hidden` : ''}).`,
-        );
-        if (netSignal.everSeen && netMoves < this.moves) {
-          log(
-            `⚠️ Only ${netMoves} of ${this.moves} moves produced a server save call - reload the page once to confirm YouTube kept the order.`,
-          );
-        }
-        log(
-          '⚠️ Keep the playlist sort on "Manual" - switching to an automatic sort discards this order.',
-        );
-        setStatus(`Done · moved ${this.moves}`);
-        this.maybeReload();
-        return { ok: true, moves: this.moves };
-      }
-      return this.fail(
-        `❌ Sort failed final verification: ${bad} of ${finalEntries.length} videos are out of place. ${this.moves} moves were applied; run Sort again to finish.`,
-      );
-    }
-
-    // Select an engine, enforce ownership checks, and run the complete verified sort.
-    async execute() {
-      const { adapter, s } = this;
-      const reported = adapter.reportedCount();
-      // Editability precondition (applies to both engines): only playlists you own can be reordered.
-      if (!playlistIsEditable()) {
-        return this.fail(
-          'Cannot sort this playlist. You can only reorder a playlist you own (or your Watch Later). Nothing was changed.',
-        );
-      }
-      if (s.filterEnabled)
-        log(
-          `🎯 Filter: ${Math.floor(s.filterMinSec / 60)}-${Math.floor(s.filterMaxSec / 60)} min (outside range → end of list)`,
-        );
-
-      const apiResult = await this.tryApiEngine();
-      if (apiResult) return apiResult;
-
-      const loaded = await this.loadAndPlan(adapter, reported);
-      if (loaded.result) return loaded.result;
-      const { entries, totalPlanned } = loaded;
-
-      const startNetCalls = netSignal.calls;
-      const loopResult = await this.runMoveLoop(
-        adapter,
-        entries,
-        reported,
-        totalPlanned,
-      );
-      if (loopResult) return loopResult;
-
-      return this.finalVerify(adapter, reported, startNetCalls);
-    }
-
-    // API engine: read full item list from server, compute target order, emit one edit_playlist
-    // move per out-of-place item, verify against a fresh server read. Returns a result object,
-    // or null if the API route isn't viable for this playlist (caller falls back to drag).
-    async executeApi() {
-      const { s } = this;
-      const context = pageWin.ytcfg.data_.INNERTUBE_CONTEXT;
-      log('⚡ Reading playlist…');
-      let items;
-      try {
-        items = await YtApi.fetchServerItems(this.listId);
-      } catch (e) {
-        log('⚠️ API read failed (' + (e && e.message ? e.message : e) + ').');
-        return null;
-      }
-      if (!items || items.length === 0) {
-        log('⚠️ API returned no items.');
-        return null;
-      }
-      if (items.some((it) => !it.setVideoId)) {
-        log(
-          `⚠️ ${items.filter((it) => !it.setVideoId).length}/${items.length} items lack a setVideoId - API cannot address them.`,
-        );
-        return null;
-      }
-      // A truncated harvest is NOT the authoritative full list - never sort against it (it would
-      // reposition the never-read tail). Fall back to the DOM-verified drag engine instead.
-      if (items.truncated) {
-        log(
-          `⚠️ API read was cut short (${items.length} of an unknown total) - not sorting a partial list.`,
-        );
-        return null;
-      }
-
-      const reported = this.adapter.reportedCount();
-      if (reported !== null && items.length < reported) {
-        const allowed = Math.ceil((s.tolerancePct / 100) * reported);
-        if (reported - items.length > allowed)
-          return this.fail(
-            `❌ Sort failed: server returned ${items.length} of ${reported} videos (missing ${reported - items.length}, tolerance ${allowed}). Nothing was changed.`,
-          );
-      }
-      log(`📊 ${items.length} videos. Sorting…`);
-
-      // Self-healing outer loop: apply the plan, then RE-READ server truth and repeat until the
-      // server itself reports fully sorted. This absorbs phantom ACKs and any server-side drift -
-      // each pass only needs to fix whatever the previous pass didn't actually land.
-      const MAX_PASSES = 5;
-      let bad = misplacedCount(items, planOrder(items, s));
-      for (let pass = 1; pass <= MAX_PASSES && bad > 0; pass++) {
-        const target = planOrder(items, s);
-        if (pass > 1)
-          log(`🔁 Pass ${pass}: ${bad} still out of place - correcting…`);
-
-        const passResult = await this.apiPass(items, target, context);
-        if (passResult) return passResult; // stop/cancel/fail terminal from within the pass
-
-        // re-read server truth for the next pass / final check
-        try {
-          items = await YtApi.fetchServerItems(this.listId);
-        } catch (e) {
-          items = null;
-        }
-        if (!items || !items.length) {
-          log(
-            `✅ Sort complete! ${this.moves} API moves applied (could not re-read the server to double-check - reload to confirm).`,
-          );
-          setStatus(`Done · moved ${this.moves}`);
-          this.maybeReload();
-          return {
-            ok: true,
-            moves: this.moves,
-            engine: 'api',
-            unverified: true,
-          };
-        }
-        const prevBad = bad;
-        bad = misplacedCount(items, planOrder(items, s));
-        if (bad === 0) break; // verified sorted
-        if (bad >= prevBad) {
-          // not converging - stop rather than spin
-          return this.fail(
-            `❌ Sort failed: the server keeps reverting moves (${bad} of ${items.length} still out of place after pass ${pass}). ${this.moves} moves applied; YouTube may be throttling - try again shortly.`,
-          );
-        }
-      }
-
-      // ONLY report success if the server-verified misplaced count is actually 0. Exhausting
-      // MAX_PASSES while still improving (bad>0) is a FAILURE, not a silent success.
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      if (bad === 0) {
-        log(
-          `✅ Sort complete! ${this.moves} API moves applied and re-verified against the server (${items.length} videos).`,
-        );
-        log('⚠️ Keep the playlist sort on "Manual" to preserve this order.');
-        setStatus(`Done · moved ${this.moves}`);
-        this.maybeReload();
-        return { ok: true, moves: this.moves, engine: 'api' };
-      }
-      return this.fail(
-        `❌ Sort failed: ${bad} of ${items.length} videos still out of place after ${MAX_PASSES} passes. ${this.moves} moves applied; run Sort again to finish.`,
-      );
-    }
-
-    // Compute EVERY needed move up front, simulating sequential apply against a scratch
-    // copy of `items` (matching the server's proven batch semantics) so each action's
-    // predecessor is honest.
-    computeMoveActions(items, target) {
-      const live = [...items];
-      const actions = [];
-      for (let j = 0; j < target.length; j++) {
-        if (live[j] && live[j].setVideoId === target[j].setVideoId) continue; // already in place
-        const a = {
-          action: 'ACTION_MOVE_VIDEO_AFTER',
-          setVideoId: target[j].setVideoId,
-        };
-        if (j > 0) a.movedSetVideoIdPredecessor = target[j - 1].setVideoId;
-        actions.push(a);
-        const from = live.findIndex(
-          (it) => it.setVideoId === target[j].setVideoId,
-        );
-        if (from !== -1) {
-          const [m] = live.splice(from, 1);
-          live.splice(j, 0, m);
-        }
-      }
-      return actions;
-    }
-
-    // Send one batch, retrying up to 3 times. Returns { ok: true, res } on success, or a
-    // terminal result object (cancelledApi()/fail()) to bubble straight out of apiPass.
-    async sendBatchWithRetry(context, chunk) {
-      let res,
-        ok = false;
-      for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
-        if (this.stopRequested) return this.cancelledApi();
-        res = await YtApi.sendActions(this.listId, context, chunk);
-        ok = res.ok;
-        if (!ok) {
-          log(
-            `⚠️ API batch attempt ${attempt}/3 failed (${res.error}) - retrying…`,
-          );
-          await this.waitAbortable(Math.max(400, this.pacing));
-        }
-      }
-      if (!ok)
-        return this.fail(
-          `❌ Sort failed: an API batch of ${chunk.length} moves failed after 3 attempts (${res && res.error}). ${this.moves} moves applied; run Sort again to finish.`,
-        );
-      return { ok: true, res };
-    }
-
-    // One pass of the plan: compute EVERY needed move up front, then send them in batches
-    // of apiBatchSize. Returns a terminal result object to abort the whole sort, or null
-    // when the pass finished.
-    async apiPass(items, target, context) {
-      const { s } = this;
-      const actions = this.computeMoveActions(items, target);
-      if (!actions.length) return null;
-
-      let passMoves = 0; // pass-local, so the progress readout denominator is honest
-      for (let i = 0; i < actions.length; i += s.apiBatchSize) {
-        if (this.stopRequested) return this.cancelledApi();
-        if (currentListId() !== this.listId)
-          return this.fail(
-            `❌ Sort failed: navigated away from the playlist mid-sort. ${this.moves} API moves were applied.`,
-          );
-        let chunk = actions.slice(i, i + s.apiBatchSize);
-        if (s.maxMovesPerRun > 0) {
-          // test hook: trim to the remaining allowance
-          const allowance = s.maxMovesPerRun - this.moves;
-          if (allowance <= 0) break;
-          if (chunk.length > allowance) chunk = chunk.slice(0, allowance);
-        }
-
-        const batchResult = await this.sendBatchWithRetry(context, chunk);
-        if (!batchResult.ok) return batchResult;
-
-        this.moves += chunk.length;
-        passMoves += chunk.length;
-        log(
-          `⚡ ${passMoves}/${actions.length} this pass (${this.moves} total, batch of ${chunk.length} in ${batchResult.res.ms}ms)`,
-        );
-        setStatus(`Sorting · ${passMoves} of ${actions.length}`);
-        if (s.maxMovesPerRun > 0 && this.moves >= s.maxMovesPerRun) {
-          log(
-            `Sort stopped: move cap ${s.maxMovesPerRun} reached (test mode). ${this.moves} API moves applied.`,
-          );
-          setStatus('Stopped at move cap');
-          return { ok: false, capped: true, moves: this.moves, engine: 'api' };
-        }
-        await this.waitAbortable(s.apiPacingMs);
-      }
-      return null;
-    }
-
-    // Return a consistent terminal result for an API sort stopped by the user.
-    cancelledApi() {
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      log(
-        `⛔ Sort cancelled by user. ${this.moves} API moves were applied before stopping.`,
-      );
-      setStatus('Stopped');
-      return { ok: false, cancelled: true, moves: this.moves, engine: 'api' };
-    }
-
-    // Fire the drag, then poll fresh DOM until the item occupies the target slot. Retry ≤3.
-    async verifiedMove(srcEntry, targetIdx, wantId) {
-      const moveTimeout = Math.max(5000, this.pacing * 8);
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        if (this.stopRequested) return false;
-        // re-resolve elements fresh each attempt (re-renders stale old references)
-        const cur = this.adapter.collect();
-        const src = cur.find((e) => e.id === wantId);
-        const dst = cur[targetIdx];
-        if (!src || !dst || !src.handle || !dst.handle) return false;
-        if (cur[targetIdx].id === wantId) return true; // already landed (late apply)
-        const snapshot = cur.map((e) => e.id).join(',');
-        // CRITICAL (live finding 2026-07-18): YouTube's drop handling is coordinate-sensitive -
-        // the DESTINATION row must be visible or the server resolves the drop to whatever row
-        // occupies those viewport coordinates. The dragged item rides on the event target, so
-        // scroll the TARGET into view, never the source.
-        try {
-          dst.el.scrollIntoView({ behavior: 'auto', block: 'center' });
-        } catch {
-          /* non-fatal */
-        }
-        await wait(60); // let layout settle before reading rects
-        simulateDrag(src.handle, dst.handle);
-        const landed = await pollUntil(
-          () => {
-            const now = this.adapter.collect();
-            return now[targetIdx] && now[targetIdx].id === wantId;
-          },
-          moveTimeout,
-          Math.max(120, this.pacing / 2),
-          () => this.stopRequested,
-        );
-        if (landed) {
-          // Polymer applies drags optimistically and re-syncs from server data moments later -
-          // a wrong server-side move REVERTS the DOM. Re-check after a settle before trusting it.
-          await this.waitAbortable(Math.max(250, this.pacing / 2));
-          const now = this.adapter.collect();
-          if (now[targetIdx] && now[targetIdx].id === wantId) return true;
-          log(
-            `⚠️ Move looked applied but was reverted by the page (attempt ${attempt}/3) - retrying…`,
-          );
-          continue;
-        }
-        const nowSnapshot = this.adapter
-          .collect()
-          .map((e) => e.id)
-          .join(',');
-        if (nowSnapshot !== snapshot) return true; // order changed some other way - let the outer loop replan
-        log(`⚠️ Move attempt ${attempt}/3 did not apply - retrying…`);
-      }
-      return false;
-    }
-
-    // Return a consistent terminal result for a drag sort stopped by the user.
-    cancelled() {
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      log(
-        `⛔ Sort cancelled by user. ${this.moves} verified moves were applied before stopping.`,
-      );
-      setStatus('Stopped');
-      return { ok: false, cancelled: true, moves: this.moves };
-    }
-    // Surface a terminal failure and preserve the number of successfully applied moves.
-    fail(msg) {
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      log(
-        msg.startsWith('❌') || msg.startsWith('Cannot sort')
-          ? msg
-          : '❌ ' + msg,
-      );
-      showLog();
-      setStatus('Could not finish · details below');
-      return { ok: false, moves: this.moves };
-    }
-  }
-
-  // ======================================================================== features
-  // One page-scrolling task at a time: Stats/Export drive the same scroll loop the sorter uses,
-  // so running them concurrently with a sort would corrupt drag verification.
-  let activeTask = null;
-  // Points the Stop button at whichever operation currently owns the page.
-  let stoppableRun = null;
-  // Cache the last complete server read so the overview and cleanup dialog share one snapshot.
-  let overviewItems = null;
-  let overviewListId = null;
-  let overviewRequestId = 0;
-  let overviewCountEl = null;
-  let overviewDurationEl = null;
-  let overviewAverageEl = null;
-  let cleanupButton = null;
-  // Claim exclusive access to scrolling and playlist mutations for one named task.
-  const claimTask = (name, run) => {
-    if (activeTask) {
-      showLog();
-      log(
-        `⚠️ ${name} unavailable: a ${activeTask} is already running - wait for it to finish (or press Stop).`,
-      );
-      return false;
-    }
-    activeTask = name;
-    stoppableRun = run || null;
-    return true;
-  };
-
-  // Reset overview controls while a fresh server snapshot is being loaded.
-  const setOverviewLoading = () => {
-    if (overviewCountEl) overviewCountEl.textContent = '…';
-    if (overviewDurationEl) overviewDurationEl.textContent = 'Calculating…';
-    if (overviewAverageEl) overviewAverageEl.textContent = 'Entire playlist';
-    if (cleanupButton) {
-      cleanupButton.disabled = true;
-      cleanupButton.textContent = 'Checking unavailable videos…';
-    }
-  };
-
-  // Render aggregate duration data and enable cleanup when unavailable entries exist.
-  const renderOverview = (items, listId = currentListId()) => {
-    overviewItems = items;
-    overviewListId = listId;
-    const available = items.filter(
-      (it) => !it.unavailable && it.durSec !== null,
-    );
-    const unavailable = items.filter((it) => it.unavailable);
-    const unknownDuration = items.filter(
-      (it) => !it.unavailable && it.durSec === null,
-    ).length;
-    const total = available.reduce((sum, it) => sum + it.durSec, 0);
-    const average = available.length ? Math.floor(total / available.length) : 0;
-    if (overviewCountEl) overviewCountEl.textContent = String(items.length);
-    if (overviewDurationEl)
-      overviewDurationEl.textContent = fmtOverviewDuration(total);
-    if (overviewAverageEl)
-      overviewAverageEl.textContent = available.length
-        ? `Average ${fmtOverviewDuration(average)}${unknownDuration ? ` · ${unknownDuration} without duration` : ''}`
-        : 'No available videos';
-    if (cleanupButton) {
-      cleanupButton.disabled = unavailable.length === 0;
-      cleanupButton.textContent = unavailable.length
-        ? `Remove unavailable · ${unavailable.length}`
-        : 'No unavailable videos';
-    }
-  };
-
-  // Fetch an authoritative playlist snapshot and ignore stale responses after navigation.
-  const refreshPlaylistOverview = async () => {
-    const requestId = ++overviewRequestId;
-    const listId = currentListId();
-    if (!listId) return;
-    setOverviewLoading();
-    try {
-      const items = YtApi.available()
-        ? await YtApi.fetchServerItems(listId)
-        : null;
-      if (requestId !== overviewRequestId || currentListId() !== listId) return;
-      if (!items || items.truncated)
-        throw new Error('playlist read incomplete');
-      renderOverview(items, listId);
-    } catch {
-      if (requestId !== overviewRequestId) return;
-      overviewItems = null;
-      overviewListId = null;
-      if (overviewCountEl) overviewCountEl.textContent = '—';
-      if (overviewDurationEl)
-        overviewDurationEl.textContent = 'Could not calculate';
-      if (overviewAverageEl) overviewAverageEl.textContent = 'Refresh the page';
-      if (cleanupButton) {
-        cleanupButton.disabled = false;
-        cleanupButton.textContent = 'Retry calculation';
-      }
-    }
-  };
-
-  // Remove confirmed unavailable entries in bounded batches and verify the server result.
-  const removeUnavailable = async (items, expectedListId) => {
-    const listId = currentListId();
-    if (!listId || listId !== expectedListId) {
-      setStatus('Playlist changed · run the check again');
-      return;
-    }
-    if (!listId || !YtApi.available()) {
-      setStatus('Could not connect to YouTube');
-      return;
-    }
-    const targets = items.filter((it) => it.unavailable && it.setVideoId);
-    if (!targets.length) {
-      setStatus('No unavailable videos');
-      return;
-    }
-
-    const control = {
-      stopRequested: false,
-      stop() {
-        this.stopRequested = true;
-      },
-    };
-    if (!claimTask('cleanup', control)) return;
-    setRunningUi(true);
-    log(`🧹 Removing ${targets.length} unavailable videos…`);
-    setStatus(`Removing: 0 of ${targets.length}`);
-    try {
-      const context = pageWin.ytcfg.data_.INNERTUBE_CONTEXT;
-      for (let i = 0; i < targets.length; i += 40) {
-        if (control.stopRequested) {
-          setStatus('Removal stopped');
-          await refreshPlaylistOverview();
-          return;
-        }
-        if (currentListId() !== listId)
-          throw new Error('the page changed to another playlist');
-        const chunk = targets.slice(i, i + 40);
-        const actions = chunk.map((it) => ({
-          action: 'ACTION_REMOVE_VIDEO',
-          setVideoId: it.setVideoId,
-        }));
-        let result = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          result = await YtApi.sendActions(listId, context, actions);
-          if (result.ok) break;
-          await wait(400);
-        }
-        if (!result || !result.ok)
-          throw new Error(
-            (result && result.error) || 'YouTube rejected the request',
-          );
-        setStatus(
-          `Removing: ${Math.min(i + chunk.length, targets.length)} of ${targets.length}`,
-        );
-        if (i + chunk.length < targets.length) await wait(settings.apiPacingMs);
-      }
-
-      const fresh = await YtApi.fetchServerItems(listId);
-      const removedIds = new Set(targets.map((it) => it.setVideoId));
-      const remaining =
-        fresh && fresh.filter((it) => removedIds.has(it.setVideoId));
-      if (!fresh || fresh.truncated || remaining.length)
-        throw new Error(
-          `could not verify removal of ${remaining ? remaining.length : targets.length} videos`,
-        );
-      log(
-        `✅ Removed ${targets.length} unavailable videos and verified the playlist.`,
-      );
-      setStatus(`Done · removed ${targets.length}`);
-      renderOverview(fresh, listId);
-      if (/^(www\.)?youtube\.com$/i.test(location.hostname))
-        setTimeout(() => location.reload(), 1200);
-    } catch (e) {
-      log(`❌ Cleanup failed: ${e && e.message ? e.message : e}`);
-      showLog();
-      setStatus('Removal did not fully complete · details below');
-      await refreshPlaylistOverview();
-    } finally {
-      activeTask = null;
-      stoppableRun = null;
-      setRunningUi(false);
-    }
-  };
-
-  // Show the unavailable entries and require an explicit destructive-action confirmation.
-  const showCleanupPreview = () => {
-    const unavailable = (overviewItems || []).filter((it) => it.unavailable);
-    if (!unavailable.length) {
-      setStatus('No unavailable videos');
-      return;
-    }
-    const removable = unavailable.filter((it) => it.setVideoId);
-    const overlay = elt('div', { class: 'yts-overlay' });
-    const modal = elt('div', {
-      class: 'yts-modal yts-modal-narrow ' + themeClass(),
-      role: 'dialog',
-      'aria-modal': 'true',
-    });
-    modal.appendChild(elt('h3', { text: 'Remove unavailable videos?' }));
-    modal.appendChild(
-      elt('p', {
-        class: 'yts-modal-copy',
-        text: `Found ${unavailable.length}. They will be permanently removed from this playlist.`,
-      }),
-    );
-    const list = elt('div', { class: 'yts-cleanup-list' });
-    unavailable
-      .slice(0, 30)
-      .forEach((it) =>
-        list.appendChild(
-          elt(
-            'div',
-            { class: 'yts-cleanup-item' },
-            elt('span', { text: it.title || 'Unavailable video' }),
-            elt('small', { text: it.unavailableReason || 'Unavailable' }),
-          ),
-        ),
-      );
-    if (unavailable.length > 30)
-      list.appendChild(
-        elt('div', {
-          class: 'yts-list-more',
-          text: `And ${unavailable.length - 30} more…`,
-        }),
-      );
-    modal.appendChild(list);
-    modal.appendChild(
-      elt('div', {
-        class: 'yts-warning',
-        text: 'This action cannot be undone.',
-      }),
-    );
-    const removeButton = elt('button', {
-      class: 'yts-btn yts-danger',
-      'data-act': 'remove',
-      text: `Remove ${removable.length}`,
-    });
-    removeButton.disabled = removable.length === 0;
-    modal.appendChild(
-      elt(
-        'div',
-        { class: 'yts-btns' },
-        elt('button', {
-          class: 'yts-btn',
-          'data-act': 'cancel',
-          text: 'Cancel',
-        }),
-        removeButton,
-      ),
-    );
-    const onKey = (ev) => {
-      if (ev.key === 'Escape') close();
-    };
-    const close = () => {
-      document.removeEventListener('keydown', onKey);
-      overlay.remove();
-      modal.remove();
-    };
-    modal.addEventListener('click', (ev) => {
-      const act =
-        ev.target &&
-        ev.target.getAttribute &&
-        ev.target.getAttribute('data-act');
-      if (act === 'cancel') close();
-      if (act === 'remove') {
-        close();
-        removeUnavailable(removable, overviewListId);
-      }
-    });
-    overlay.addEventListener('click', close);
-    document.addEventListener('keydown', onKey);
-    document.body.appendChild(overlay);
-    document.body.appendChild(modal);
-    setTimeout(() => modal.querySelector('[data-act="cancel"]')?.focus(), 0);
-  };
-
-  // Produce a detailed duration summary in the diagnostic log.
-  const runStats = async () => {
-    const adapter = detectAdapter();
-    if (!adapter) {
-      showLog();
-      log('❌ Stats failed: no playlist detected on this page.');
-      return;
-    }
-    const run = new SortRun(adapter, settings); // reuse loading engine (and its stop flag)
-    if (!claimTask('stats run', run)) return;
-    try {
-      showLog();
-      log('📊 Analyzing playlist…');
-      const entries =
-        settings.scope === 'all'
-          ? await loadAll(adapter, run, adapter.reportedCount())
-          : adapter.collect();
-      const durations = entries.map((e) => e.durSec).filter((d) => d !== null);
-      const unavailable = entries.length - durations.length;
-      if (durations.length === 0) {
-        log('❌ No videos with parseable durations found.');
-        return;
-      }
-      const total = durations.reduce((a, b) => a + b, 0);
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      log('📊 PLAYLIST ANALYSIS');
-      log(
-        `📹 Videos analyzed: ${durations.length}${unavailable ? `  (⚠️ ${unavailable} unavailable/live)` : ''}`,
-      );
-      log(`⏱️ Total duration: ${fmtLong(total)}`);
-      log(
-        `   Average length: ${fmtLong(Math.floor(total / durations.length))}`,
-      );
-      log(
-        `   Shortest: ${fmtDuration(Math.min(...durations))}   Longest: ${fmtDuration(Math.max(...durations))}`,
-      );
-      log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-    } finally {
-      activeTask = null;
-      stoppableRun = null;
-    }
-  };
-
-  // Download the currently collected playlist order as a UTF-8 CSV file.
-  const runExport = async () => {
-    const adapter = detectAdapter();
-    if (!adapter) {
-      showLog();
-      log('❌ Export failed: no playlist detected on this page.');
-      return;
-    }
-    const run = new SortRun(adapter, settings);
-    if (!claimTask('export run', run)) return;
-    try {
-      showLog();
-      log('📤 Exporting playlist…');
-      const entries =
-        settings.scope === 'all'
-          ? await loadAll(adapter, run, adapter.reportedCount())
-          : adapter.collect();
-      if (entries.length === 0) {
-        log('❌ Export failed: 0 videos found.');
-        return;
-      }
-      let csv = 'Position,Title,Duration,URL\n';
-      entries.forEach((e, i) => {
-        const title = '"' + (e.title || 'Unknown').replace(/"/g, '""') + '"';
-        const dur =
-          e.durSec === null
-            ? 'N/A'
-            : `${String(Math.floor(e.durSec / 3600)).padStart(2, '0')}:${String(Math.floor((e.durSec % 3600) / 60)).padStart(2, '0')}:${String(e.durSec % 60).padStart(2, '0')}`;
-        const idm = (e.url || '').match(/[?&]v=([A-Za-z0-9_-]+)/);
-        const url = idm ? `https://www.youtube.com/watch?v=${idm[1]}` : '';
-        csv += `${i + 1},${title},${dur},${url}\n`;
-      });
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-      const a = document.createElement('a');
-      const listm = location.search.match(/list=([^&]+)/);
-      const d = new Date();
-      a.href = URL.createObjectURL(blob);
-      a.download = `youtube_playlist_${listm ? listm[1] : 'export'}_${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.csv`;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(a.href);
-      log(`✅ Exported ${entries.length} videos to ${a.download}`);
-    } finally {
-      activeTask = null;
-      stoppableRun = null;
-    }
-  };
-
-  // ======================================================================== sort entry point
-  let sortButton = null;
-  let stopButton = null;
-  // Keep mutation controls and the Stop button synchronized with task ownership.
-  const setRunningUi = (running) => {
-    if (sortButton) {
-      sortButton.disabled = running;
-      sortButton.style.opacity = running ? '0.5' : '1';
-    }
-    if (cleanupButton) {
-      cleanupButton.disabled =
-        running ||
-        (overviewItems !== null && !overviewItems.some((it) => it.unavailable));
-      cleanupButton.style.display = running ? 'none' : '';
-    }
-    if (stopButton) stopButton.style.display = running ? '' : 'none';
-  };
-
-  // Validate the current page, claim the task slot, and execute one guarded sort.
-  const startSort = async () => {
-    if (activeRun) {
-      log('⚠️ A sort is already running - ignoring the extra click.');
-      return;
-    }
-    const adapter = detectAdapter();
-    if (!adapter) {
-      log('Cannot sort: no playlist detected on this page.');
-      setStatus('No playlist found');
-      return;
-    }
-
-    activeRun = new SortRun(adapter, settings);
-    if (!claimTask('sort', activeRun)) {
-      activeRun = null;
-      return;
-    }
-    setRunningUi(true);
-    setStatus('Sorting…');
-    try {
-      await activeRun.execute();
-    } catch (e) {
-      log(
-        `❌ Sort failed: unexpected error - ${e && e.message ? e.message : e}`,
-      );
-      console.error('[YTSort]', e);
-      showLog();
-      setStatus('Could not finish · details below');
-    } finally {
-      activeRun = null;
-      activeTask = null;
-      stoppableRun = null;
-      setRunningUi(false);
-    }
-  };
-
-  // ======================================================================== UI
-  // Theme-aware: the panel and modals carry a `yts-light`/`yts-dark` class and read colors from
-  // CSS variables set per theme, so they match YouTube's own light/dark surfaces natively (solid
-  // backgrounds - no translucent ambient bleed) and follow the theme when the user toggles it.
-  const CSS = `
-    .sort-playlist-wrapper, .yts-modal {
-      --s-text:#f1f1f1; --s-text2:#aaa; --s-surface:#212121; --s-border:rgba(255,255,255,.15);
-      --s-btn:rgba(255,255,255,.1); --s-btn-hover:rgba(255,255,255,.2); --s-link:#3ea6ff;
-      --s-log-bg:#0f0f0f; --s-log-text:#f1f1f1; --s-scheme:dark;
-    }
-    .sort-playlist-wrapper.yts-light, .yts-modal.yts-light {
-      --s-text:#0f0f0f; --s-text2:#606060; --s-surface:#ffffff; --s-border:rgba(0,0,0,.12);
-      --s-btn:rgba(0,0,0,.05); --s-btn-hover:rgba(0,0,0,.1); --s-link:#065fd4;
-      --s-log-bg:#f8f8f8; --s-log-text:#0f0f0f; --s-scheme:light;
-    }
-    .sort-playlist-wrapper { margin-top: 12px; font-family: Roboto, Arial, sans-serif; }
-    .sort-playlist-details { border: 1px solid var(--s-border); border-radius: 14px; background: var(--s-surface); color: var(--s-text); overflow: hidden; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
-    .sort-playlist-summary { list-style: none; padding: 13px 16px; font-weight: 600; cursor: pointer; display: flex; align-items:center; justify-content: space-between; user-select: none; font-size: 14px; color: var(--s-text); }
-    .sort-playlist-summary::-webkit-details-marker { display: none; }
-    .sort-playlist-summary::after { content:'⌃'; color:var(--s-text2); font-size:12px; transition:transform .15s ease; }
-    .sort-playlist-details:not([open]) .sort-playlist-summary::after { transform:rotate(180deg); }
-    .sort-playlist-content { padding: 0 16px 14px; color: var(--s-text); }
-    .yts-overview { display:grid; grid-template-columns: 80px minmax(130px,1fr); gap:8px; margin:0 0 14px; }
-    .yts-stat { border-radius:10px; padding:10px 12px; background:var(--s-btn); min-width:0; }
-    .yts-stat-value { display:block; font-size:16px; line-height:1.25; font-weight:650; color:var(--s-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .yts-stat-label { display:block; margin-top:3px; color:var(--s-text2); font-size:11px; line-height:1.3; }
-    .yts-control-label { display:block; margin:0 0 6px; color:var(--s-text2); font-size:11px; font-weight:600; }
-    .sort-playlist-button { display: flex; flex-direction:column; gap: 8px; margin:10px 0 8px; }
-    .yts-btn { border: 1px solid var(--s-border); border-radius: 18px; padding: 8px 14px; cursor: pointer; font-size: 13px; font-weight: 500; background: var(--s-btn); color: var(--s-text); transition: background .15s ease, opacity .15s ease; }
-    .yts-btn:hover { background: var(--s-btn-hover); }
-    .yts-btn:disabled { cursor: default; opacity: .5; }
-    .yts-primary { font-weight: 600; background:#f2f2f2; color:#0f0f0f; border-color:transparent; }
-    .yts-light .yts-primary { background:#0f0f0f; color:#fff; }
-    .yts-danger { color:#fff !important; background:#c5221f !important; border-color:#c5221f !important; font-weight:600; }
-    .yts-selects { display: flex; gap: 8px; margin-bottom: 8px; }
-    /* color-scheme makes the NATIVE dropdown (option list) render in the right theme instead of
-       white-on-white in dark mode; option colors are a belt-and-suspenders fallback. */
-    .yts-select { width:100%; border: 1px solid var(--s-border); border-radius: 9px; padding: 8px 10px; font-size: 13px; background: var(--s-btn); color: var(--s-text); color-scheme: var(--s-scheme); }
-    .yts-select option { background: var(--s-surface); color: var(--s-text); }
-    .yts-status { font-size: 12px; color: var(--s-text2); margin: 7px 1px 0; min-height: 15px; }
-    .yts-log { padding: 10px; border-radius: 8px; background: var(--s-log-bg); color: var(--s-log-text); border: 1px solid var(--s-border); font: 11.5px/1.5 ui-monospace, Menlo, Consolas, monospace; max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
-    .yts-tools { margin-top:12px; border-top:1px solid var(--s-border); padding-top:9px; }
-    .yts-tools summary { cursor:pointer; color:var(--s-text2); font-size:11px; user-select:none; }
-    .yts-tools-body { margin-top:8px; }
-    .yts-tools-actions { display:flex; gap:6px; margin-top:7px; }
-    .yts-tools-actions .yts-btn { padding:5px 10px; font-size:11px; }
-    .yts-stop { color:#e85d5d; }
-    .yts-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 99998; }
-    .yts-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); background: var(--s-surface); color: var(--s-text); border: 1px solid var(--s-border); border-radius: 12px; padding: 20px; z-index: 99999; max-width: 760px; width: 92%; max-height: 82vh; overflow-y: auto; font-size: 13px; font-family: Roboto, Arial, sans-serif; }
-    .yts-modal h3 { margin: 0 0 10px; } .yts-modal h4 { margin: 8px 0 6px; }
-    .yts-modal-copy { color:var(--s-text2); line-height:1.45; margin:0 0 12px; }
-    .yts-modal .yts-btn { background: var(--s-btn); color: var(--s-text); border: 1px solid var(--s-border); }
-    .yts-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-height: 46vh; overflow-y: auto; border: 1px solid var(--s-border); border-radius: 8px; padding: 8px; }
-    .yts-row { padding: 3px 4px; border-bottom: 1px solid var(--s-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .yts-row span { color: var(--s-text2); }
-    .yts-list-more { padding:8px 4px; color:var(--s-text2); font-size:11px; }
-    .yts-cleanup-list { max-height:300px; overflow:auto; border:1px solid var(--s-border); border-radius:9px; }
-    .yts-cleanup-item { display:flex; justify-content:space-between; gap:12px; padding:9px 10px; border-bottom:1px solid var(--s-border); }
-    .yts-cleanup-item:last-child { border-bottom:none; }
-    .yts-cleanup-item span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .yts-cleanup-item small { flex:none; color:var(--s-text2); }
-    .yts-warning { margin-top:10px; color:#e85d5d; font-size:12px; }
-    .yts-btns { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 16px; }
-    .yts-btns-right { display: flex; gap: 8px; }
-    .yts-modal.yts-modal-narrow { max-width: 430px; }
-    .yts-sec { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--s-text2); margin: 16px 0 6px; padding-top: 12px; border-top: 1px solid var(--s-border); }
-    .yts-sec.yts-sec-first { border-top: none; padding-top: 2px; margin-top: 6px; }
-    .yts-settings-row { display: flex; justify-content: space-between; align-items: center; margin: 7px 0; gap: 16px; }
-    .yts-settings-row label { color: var(--s-text); flex: 1; min-width: 0; }
-    .yts-settings-row input[type=number] { width: 92px; flex: none; background: var(--s-btn); color: var(--s-text); border: 1px solid var(--s-border); border-radius: 6px; padding: 4px 6px; }
-    .yts-settings-row input:disabled { cursor: not-allowed; }
-    .yts-settings-row.yts-dependent label { padding-left: 16px; position: relative; }
-    .yts-settings-row.yts-dependent label::before { content: '↳'; position: absolute; left: 2px; color: var(--s-text2); }
-    .yts-settings-row.yts-off { opacity: .42; }
-    @media (max-width:520px) { .yts-cols { grid-template-columns:1fr; } }
-  `;
-
-  // Inject the extension stylesheet once per YouTube document.
-  const injectCss = () => {
-    if (document.getElementById('yts-style')) return;
-    const el = document.createElement('style');
-    el.id = 'yts-style';
-    el.textContent = CSS;
-    document.head.appendChild(el);
-  };
-
-  // ---- theme detection (YouTube's own light/dark) ----
-  let panelWrapper = null;
-  // Prefer YouTube's theme markers, then inspect opaque backgrounds, then use the OS preference.
-  const isDarkTheme = () => {
-    // 1. YouTube's authoritative signal: a `dark` attribute on <html> (or ytd-app)
-    if (document.documentElement.hasAttribute('dark')) return true;
-    const app = document.querySelector('ytd-app');
-    if (app && app.hasAttribute('dark')) return true;
-    // 2. luminance of the first OPAQUE surface background (a transparent rgba(0,0,0,0) is NOT dark)
-    for (const node of [document.documentElement, document.body, app]) {
-      if (!node) continue;
-      const m = (getComputedStyle(node).backgroundColor || '').match(
-        /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?/,
-      );
-      if (m && (m[4] === undefined || parseFloat(m[4]) > 0.1)) {
-        return 0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3] < 128;
-      }
-    }
-    // 3. last resort: OS/browser preference
-    try {
-      return window.matchMedia('(prefers-color-scheme: dark)').matches;
-    } catch {
-      return false;
-    }
-  };
-  // Return the CSS class applied to panels and dialogs for the detected theme.
-  const themeClass = () => (isDarkTheme() ? 'yts-dark' : 'yts-light');
-  // Update an already mounted panel after YouTube changes theme.
-  const applyPanelTheme = () => {
-    if (!panelWrapper) return;
-    const d = isDarkTheme();
-    panelWrapper.classList.toggle('yts-dark', d);
-    panelWrapper.classList.toggle('yts-light', !d);
-  };
-  let themeWatchSet = false;
-  // Watch both YouTube and operating-system theme signals without installing duplicate observers.
-  const watchTheme = () => {
-    // re-detect shortly after mount: YouTube's theme/background can settle a beat after the panel
-    // renders (background is briefly transparent during load)
-    setTimeout(applyPanelTheme, 500);
-    setTimeout(applyPanelTheme, 1500);
-    if (themeWatchSet) return;
-    themeWatchSet = true;
-    try {
-      // watch YouTube's own dark toggle (html[dark] / ytd-app[dark]) and OS preference changes
-      new MutationObserver(applyPanelTheme).observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['dark'],
-      });
-      const app = document.querySelector('ytd-app');
-      if (app)
-        new MutationObserver(applyPanelTheme).observe(app, {
-          attributes: true,
-          attributeFilter: ['dark'],
-        });
-      window
-        .matchMedia('(prefers-color-scheme: dark)')
-        .addEventListener('change', applyPanelTheme);
-    } catch {
-      /* observers unavailable */
-    }
-  };
-
-  // `offsetParent` is null for descendants of YouTube's fixed immersive playlist
-  // header, even while they are visibly rendered. Use layout boxes instead so
-  // Watch Later and ordinary playlists share the same visibility test.
-  const isVisible = (el) => {
-    if (!el || !el.isConnected || !el.getClientRects().length) return false;
-    const style = getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden';
-  };
-  // Return the first rendered match because YouTube often keeps hidden duplicate headers.
-  const firstVisible = (selector) =>
-    [...document.querySelectorAll(selector)].find(isVisible);
-  // Choose a stable visible location in either the current or legacy playlist header.
-  const findMountPoint = () => {
-    // NEW arch: insert after the VISIBLE actions row. YouTube renders hidden duplicate headers,
-    // so we must NOT fall back to a hidden row (the panel would render inside a display:none header).
-    // If a row exists but isn't visible yet, return null so the observer retries once it is.
+  var firstVisible = (selector2) => [...document.querySelectorAll(selector2)].find(isVisible);
+  var findMountPoint = () => {
     const rows = [
-      ...document.querySelectorAll('.ytFlexibleActionsViewModelActionRow'),
+      ...document.querySelectorAll(".ytFlexibleActionsViewModelActionRow")
     ];
     if (rows.length) {
       const visRow = rows.find(isVisible);
-      if (visRow) return { el: visRow, mode: 'after' };
+      if (visRow) return { el: visRow, mode: "after" };
     }
-    // Legacy/immersive header. Watch Later has no flexible actions row. Its
-    // generic `#container` belongs to the dynamic TITLE component; appending
-    // the panel there makes it overflow across the title and Play/Shuffle
-    // controls. Mount after the real play/actions row instead.
     const afterCandidates = [
-      firstVisible('ytd-playlist-header-renderer .play-menu.wide-screen-form'),
-      firstVisible('ytd-playlist-header-renderer .metadata-action-bar'),
-      firstVisible('ytd-playlist-header-renderer #actions'),
-      firstVisible('ytd-playlist-sidebar-primary-info-renderer #menu'),
+      firstVisible("ytd-playlist-header-renderer .play-menu.wide-screen-form"),
+      firstVisible("ytd-playlist-header-renderer .metadata-action-bar"),
+      firstVisible("ytd-playlist-header-renderer #actions"),
+      firstVisible("ytd-playlist-sidebar-primary-info-renderer #menu")
     ];
     const afterTarget = afterCandidates.find(isVisible);
-    if (afterTarget) return { el: afterTarget, mode: 'after' };
-
-    // Last-resort containers are deliberately specific. Never use the first
-    // `#container` or the header root: both can be fixed-size internal nodes.
+    if (afterTarget) return { el: afterTarget, mode: "after" };
     const appendCandidates = [
-      firstVisible('ytd-playlist-header-renderer .metadata-wrapper'),
-      firstVisible('ytd-playlist-sidebar-primary-info-renderer'),
+      firstVisible("ytd-playlist-header-renderer .metadata-wrapper"),
+      firstVisible("ytd-playlist-sidebar-primary-info-renderer")
     ];
     const appendTarget = appendCandidates.find(isVisible);
-    if (appendTarget) return { el: appendTarget, mode: 'append' };
+    if (appendTarget) return { el: appendTarget, mode: "append" };
     return null;
   };
-
-  // Assemble the complete sorter panel and connect each control to its handler.
-  const buildPanel = () => {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'sort-playlist-wrapper ' + themeClass();
-    panelWrapper = wrapper;
-    watchTheme();
-    const details = document.createElement('details');
-    details.className = 'sort-playlist-details';
-    details.open = true;
-    details.appendChild(
-      elt(
-        'summary',
-        { class: 'sort-playlist-summary' },
-        elt('span', { text: 'Sort playlist by duration' }),
-      ),
+  var selector = "ytd-playlist-video-renderer";
+  var handles = () => Array.from(document.querySelectorAll(selector + " yt-icon#reorder"));
+  function access() {
+    const first = document.querySelector(selector + " yt-icon#reorder");
+    if (isVisible(first) || first && handles().some(isVisible)) return "";
+    const menu = document.querySelector(
+      "yt-sort-filter-sub-menu-renderer,ytd-sort-filter-sub-menu-renderer"
     );
-    const content = document.createElement('div');
-    content.className = 'sort-playlist-content';
-
-    const overview = elt('div', { class: 'yts-overview' });
-    overviewCountEl = elt('strong', { class: 'yts-stat-value', text: '…' });
-    overviewDurationEl = elt('strong', {
-      class: 'yts-stat-value',
-      text: 'Calculating…',
-    });
-    overviewAverageEl = elt('span', {
-      class: 'yts-stat-label',
-      text: 'Entire playlist',
-    });
-    overview.appendChild(
-      elt(
-        'div',
-        { class: 'yts-stat' },
-        overviewCountEl,
-        elt('span', { class: 'yts-stat-label', text: 'Videos' }),
-      ),
-    );
-    overview.appendChild(
-      elt('div', { class: 'yts-stat' }, overviewDurationEl, overviewAverageEl),
-    );
-    content.appendChild(overview);
-
-    // Always operate on the complete playlist to avoid accidentally sorting a partial list.
-    settings.scope = 'all';
-    saveSettings(settings);
-    content.appendChild(
-      elt('label', { class: 'yts-control-label', text: 'Sort order' }),
-    );
-    const selects = document.createElement('div');
-    selects.className = 'yts-selects';
-    const modeSel = elt(
-      'select',
-      { class: 'yts-select' },
-      elt('option', { value: 'asc', text: 'Shortest first' }),
-      elt('option', { value: 'desc', text: 'Longest first' }),
-    );
-    modeSel.value = settings.sortMode;
-    modeSel.onchange = () => {
-      settings.sortMode = modeSel.value === 'desc' ? 'desc' : 'asc';
-      saveSettings(settings);
-    };
-    selects.appendChild(modeSel);
-    content.appendChild(selects);
-
-    const btnRow = document.createElement('div');
-    btnRow.className = 'sort-playlist-button';
-    // Create buttons through one error boundary so rejected async handlers reach the log.
-    const mkBtn = (label, cls, fn, title, parent = btnRow) => {
-      const b = document.createElement('button');
-      b.className = 'yts-btn' + (cls ? ' ' + cls : '');
-      b.innerText = label;
-      if (title) {
-        b.title = title;
-        b.setAttribute('aria-label', title);
-      }
-      b.onclick = () => {
-        Promise.resolve()
-          .then(fn)
-          .catch((e) => {
-            log('❌ ' + (e && e.message ? e.message : e));
-            console.error('[YTSort]', e);
-          });
+    if (first || /manual|вручную|ручной/i.test(menu?.textContent || ""))
+      return "manual";
+    return "readonly";
+  }
+  function collect() {
+    const keys = config(true).rows;
+    return Array.from(document.querySelectorAll(selector), (row, i) => {
+      const link = row.querySelector("a#thumbnail");
+      const t = link?.querySelector("#text")?.textContent?.trim() || "";
+      const seconds = /^\d+:\d\d(:\d\d)?$/.test(t) ? t.split(":").reduce((s, x) => 60 * s + Number(x), 0) : null;
+      return {
+        key: keys?.[i] || "",
+        id: link?.href ? new URL(link.href).searchParams.get("v") || "" : "",
+        title: row.querySelector("#video-title")?.textContent?.trim() || "",
+        seconds,
+        reason: "",
+        channel: row.querySelector("#channel-name")?.textContent?.trim() || ""
       };
-      parent.appendChild(b);
-      return b;
-    };
-    sortButton = mkBtn('Sort playlist', 'yts-primary', () => startSort());
-    stopButton = mkBtn(
-      'Stop',
-      'yts-stop',
-      () => {
-        if (stoppableRun) {
-          stoppableRun.stop();
-          setStatus('Stopping…');
-        }
-      },
-      'Stop the current operation',
-    );
-    stopButton.style.display = 'none';
-    cleanupButton = mkBtn('Checking unavailable videos…', '', () =>
-      overviewItems ? showCleanupPreview() : refreshPlaylistOverview(),
-    );
-    cleanupButton.disabled = true;
-    content.appendChild(btnRow);
-
-    statusEl = document.createElement('div');
-    statusEl.className = 'yts-status';
-    statusEl.setAttribute('role', 'status');
-    statusEl.setAttribute('aria-live', 'polite');
-    statusEl.textContent = 'Ready';
-    content.appendChild(statusEl);
-
-    const tools = elt(
-      'details',
-      { class: 'yts-tools' },
-      elt('summary', { text: 'More' }),
-    );
-    const toolsBody = elt('div', { class: 'yts-tools-body' });
-    logEl = document.createElement('div');
-    logEl.className = 'yts-log';
-    logEl.style.display = 'block';
-    logEl.textContent = '[Ready]';
-    toolsBody.appendChild(logEl);
-    renderLog();
-    const toolsActions = elt('div', { class: 'yts-tools-actions' });
-    mkBtn('Export CSV', '', runExport, 'Download the video list', toolsActions);
-    mkBtn('Settings', '', showSettingsModal, 'Settings', toolsActions);
-    mkBtn(
-      'Copy log',
-      '',
-      async () => {
-        await navigator.clipboard.writeText(
-          logEntries.map((e) => e.line).join('\n'),
-        );
-        log('✅ Log copied to clipboard.');
-      },
-      'Copy log',
-      toolsActions,
-    );
-    toolsBody.appendChild(toolsActions);
-    tools.appendChild(toolsBody);
-    content.appendChild(tools);
-
-    details.appendChild(content);
-    wrapper.appendChild(details);
-    return wrapper;
-  };
-
-  // Build the settings dialog and commit changes only when the user selects Save.
-  const showSettingsModal = () => {
-    const overlay = elt('div', { class: 'yts-overlay' });
-    const modal = elt('div', {
-      class: 'yts-modal yts-modal-narrow ' + themeClass(),
-      role: 'dialog',
-      'aria-modal': 'true',
     });
-    const row = (label, input, cls) =>
-      elt(
-        'div',
-        { class: 'yts-settings-row' + (cls ? ' ' + cls : '') },
-        elt('label', { text: label }),
-        input,
-      );
-    const sec = (title, first) =>
-      elt('div', {
-        class: 'yts-sec' + (first ? ' yts-sec-first' : ''),
-        text: title,
-      });
-    const g = (id) => modal.querySelector('#' + id);
-    modal.appendChild(elt('h3', { text: 'Settings' }));
-
-    // --- Sorting: what to sort and what happens when it finishes ---
-    modal.appendChild(sec('Behavior', true));
-    modal.appendChild(
-      row(
-        'Refresh the page after sorting',
-        elt('input', {
-          type: 'checkbox',
-          id: 'yts-reload',
-          checked: settings.reloadAfterSort,
-        }),
-      ),
-    );
-    modal.appendChild(
-      row(
-        'Only sort videos within a duration range',
-        elt('input', {
-          type: 'checkbox',
-          id: 'yts-filt',
-          checked: settings.filterEnabled,
-        }),
-      ),
-    );
-    modal.appendChild(
-      row(
-        'Minimum duration, minutes',
-        elt('input', {
-          type: 'number',
-          id: 'yts-fmin',
-          min: 0,
-          step: 1,
-          value: Math.floor(settings.filterMinSec / 60),
-        }),
-        'yts-dependent',
-      ),
-    );
-    modal.appendChild(
-      row(
-        'Maximum duration, minutes',
-        elt('input', {
-          type: 'number',
-          id: 'yts-fmax',
-          min: 0,
-          step: 1,
-          value: Math.floor(settings.filterMaxSec / 60),
-        }),
-        'yts-dependent',
-      ),
-    );
-
-    // --- Advanced: performance + technical knobs most people never touch ---
-    modal.appendChild(sec('Diagnostics'));
-    modal.appendChild(
-      row(
-        'Delay between actions, ms',
-        elt('input', {
-          type: 'number',
-          id: 'yts-pacing',
-          min: 100,
-          max: 5000,
-          step: 50,
-          value: settings.pacing,
-        }),
-      ),
-    );
-    modal.appendChild(
-      row(
-        'Actions per request',
-        elt('input', {
-          type: 'number',
-          id: 'yts-batch',
-          min: 1,
-          max: 100,
-          step: 1,
-          value: settings.apiBatchSize,
-        }),
-      ),
-    );
-    modal.appendChild(
-      row(
-        'Missing-video tolerance, %',
-        elt('input', {
-          type: 'number',
-          id: 'yts-tol',
-          min: 0,
-          max: 100,
-          step: 1,
-          value: settings.tolerancePct,
-        }),
-      ),
-    );
-
-    modal.appendChild(
-      elt(
-        'div',
-        { class: 'yts-btns' },
-        elt('button', {
-          class: 'yts-btn',
-          'data-act': 'reset',
-          text: 'Reset',
-        }),
-        elt(
-          'div',
-          { class: 'yts-btns-right' },
-          elt('button', {
-            class: 'yts-btn',
-            'data-act': 'cancel',
-            text: 'Cancel',
-          }),
-          elt('button', {
-            class: 'yts-btn yts-primary',
-            'data-act': 'save',
-            text: 'Save',
-          }),
-        ),
-      ),
-    );
-
-    // Duration inputs only matter when the range filter is enabled.
-    const syncDependents = () => {
-      const on = !!g('yts-filt').checked;
-      ['yts-fmin', 'yts-fmax'].forEach((id) => {
-        const el = g(id);
-        if (el) el.disabled = !on;
-      });
-      modal
-        .querySelectorAll('.yts-dependent')
-        .forEach((r) => r.classList.toggle('yts-off', !on));
-    };
-    g('yts-filt').addEventListener('change', syncDependents);
-    syncDependents();
-
-    const onKey = (ev) => {
-      if (ev.key === 'Escape') close();
-    };
-    const close = () => {
-      document.removeEventListener('keydown', onKey);
-      overlay.remove();
-      modal.remove();
-    };
-    modal.addEventListener('click', (ev) => {
-      const act =
-        ev.target &&
-        ev.target.getAttribute &&
-        ev.target.getAttribute('data-act');
-      if (act === 'cancel') close();
-      if (act === 'reset') {
-        // repopulate the form with defaults; not persisted until Save (so Cancel still backs out)
-        const set = (id, v) => {
-          const el = g(id);
-          if (!el) return;
-          if (el.type === 'checkbox') el.checked = v;
-          else el.value = v;
-        };
-        set('yts-reload', DEFAULTS.reloadAfterSort);
-        set('yts-filt', DEFAULTS.filterEnabled);
-        set('yts-fmin', Math.floor(DEFAULTS.filterMinSec / 60));
-        set('yts-fmax', Math.floor(DEFAULTS.filterMaxSec / 60));
-        set('yts-pacing', DEFAULTS.pacing);
-        set('yts-batch', DEFAULTS.apiBatchSize);
-        set('yts-tol', DEFAULTS.tolerancePct);
-        syncDependents();
-      }
-      if (act === 'save') {
-        settings = validateSettings({
-          ...settings,
-          pacing: g('yts-pacing').value,
-          apiBatchSize: g('yts-batch').value,
-          tolerancePct: g('yts-tol').value,
-          filterEnabled: g('yts-filt').checked,
-          filterMinSec: (parseInt(g('yts-fmin').value, 10) || 0) * 60,
-          filterMaxSec: (parseInt(g('yts-fmax').value, 10) || 600) * 60,
-          reloadAfterSort: g('yts-reload').checked,
-          logVisible: false,
-        });
-        saveSettings(settings);
-        setStatus('Settings saved');
-        close();
-      }
-    });
-    overlay.addEventListener('click', close);
-    document.addEventListener('keydown', onKey);
-    document.body.appendChild(overlay);
-    document.body.appendChild(modal);
-    setTimeout(() => modal.querySelector('[data-act="cancel"]')?.focus(), 0);
-  };
-
-  // ======================================================================== lifecycle
-  // A single shared observer waits for YouTube's asynchronously rendered header.
-  let mountObserver = null;
-
-  // Limit the extension UI to canonical playlist routes with a list identifier.
-  const isPlaylistPage = () =>
-    location.pathname === '/playlist' &&
-    new URLSearchParams(location.search).has('list');
-
-  // ?ytsort=1 on a playlist URL → auto-run the sort ONCE, headless (no button click), after an
-  // auth check. This optional URL trigger works only in a browser signed in to YouTube because
-  // InnerTube writes require the current session. The parameter is removed immediately so a reload
-  // or in-app remount cannot start the same operation twice.
-  const AUTOSORT_PARAM = 'ytsort';
-  let autoSortPending = false;
-  const maybeAutoSort = () => {
-    const params = new URLSearchParams(location.search);
-    if (!params.get(AUTOSORT_PARAM) || autoSortPending) return;
-    autoSortPending = true;
-    params.delete(AUTOSORT_PARAM);
-    const qs = params.toString();
-    history.replaceState(
-      null,
-      '',
-      location.pathname + (qs ? '?' + qs : '') + location.hash,
-    );
-    (async () => {
-      try {
-        const authed = YtApi.available() && !!(await YtApi.sapisidHash());
-        if (!authed) {
-          showLog();
-          log(
-            '❌ Auto-sort needs you signed in to YouTube — no account session was found on this page. Sign in, then open the link again.',
-          );
-          setStatus('Not signed in');
-          return;
-        }
-        log('▶ Auto-sort requested by the link — sorting this playlist now…');
-        // Let the playlist finish its first paint so the adapter/engine act on a live page, then
-        // A URL trigger means "do it"; sorting always runs immediately.
-        await new Promise((r) => setTimeout(r, 700));
-        await startSort();
-      } finally {
-        autoSortPending = false;
-      }
-    })();
-  };
-
-  // Wait for a late-rendered header; instance-local capture prevents an old timeout from
-  // disconnecting a newer observer.
-  const waitForMountPoint = () => {
-    if (mountObserver) return;
-    const obs = new MutationObserver(() => {
-      if (!isPlaylistPage()) return;
-      if (findMountPoint()) {
-        obs.disconnect();
-        if (mountObserver === obs) mountObserver = null;
-        mountIfPlaylist();
-      }
-    });
-    mountObserver = obs;
-    obs.observe(document.documentElement, { childList: true, subtree: true });
-    setTimeout(() => {
-      obs.disconnect();
-      if (mountObserver === obs) mountObserver = null;
-    }, 60000);
-  };
-
-  // Insert a fresh panel at the selected mount point and restore active-run state if needed.
-  const mountPanel = (mount) => {
-    injectCss();
-    const panel = buildPanel();
-    if (mount.mode === 'after')
-      mount.el.insertAdjacentElement('afterend', panel);
-    else mount.el.appendChild(panel);
-    if (activeRun) {
-      // a remount mid-run must reflect the run, not reset to idle
-      setRunningUi(true);
-      setStatus(`Sorting… moved ${activeRun.moves}`);
-    }
-    console.log(
-      `[YTSort] v${VERSION} ready (${detectAdapter() ? detectAdapter().name : 'no'} layout).`,
-    ); // console only - not user-facing panel noise
-    setTimeout(refreshPlaylistOverview, 500);
-    maybeAutoSort(); // fire the URL-triggered auto-sort now that the panel + playlist are live
-  };
-
-  // Mount once on playlist pages, or arrange a retry when the header is not ready yet.
-  const mountIfPlaylist = () => {
+  }
+  async function domRead(list, signal, delay) {
+    const expected = count(), top = scrollY;
     try {
-      if (!isPlaylistPage()) return;
-      const existing = document.querySelector('.sort-playlist-wrapper');
-      if (existing && existing.isConnected) return; // already mounted
-      const mount = findMountPoint();
-      if (!mount) {
-        waitForMountPoint();
-        return;
+      for (let idle = 0; idle < 6; ) {
+        check(list, signal);
+        const n = document.querySelectorAll(selector).length;
+        if (expected === null || n >= expected) break;
+        scrollTo(0, document.documentElement.scrollHeight);
+        await pause(delay, signal);
+        idle = n === document.querySelectorAll(selector).length ? idle + 1 : 0;
       }
-      mountPanel(mount);
-    } catch (e) {
-      console.error('[YTSort] mount failed:', e);
+      const a = collect();
+      if (!a.length || expected === null || !complete(a, expected))
+        throw Error("partial");
+      return a;
+    } finally {
+      if (!signal.aborted) scrollTo(0, top);
     }
-  };
+  }
+  async function drag(list, signal, a, target, delay, tick) {
+    const top = scrollY, live = ids(a);
+    try {
+      for (let i = 0; i < target.length; i++) {
+        if (live[i] === target[i]) continue;
+        check(list, signal);
+        const from = live.indexOf(target[i]), h = handles();
+        if (access() || h.length !== live.length || !same(config(true).rows, live))
+          throw Error("changed");
+        h[i].scrollIntoView({ block: "center" });
+        await pause(80, signal);
+        check(list, signal);
+        simulateDrag(h[from], h[i]);
+        live.splice(i, 0, ...live.splice(from, 1));
+        await pause(delay, signal);
+        for (let n = 0; n < 10 && !same(config(true).rows, live); n++)
+          await pause(200, signal);
+        if (!same(config(true).rows, live)) throw Error("verify");
+        tick(i + 1, target.length);
+      }
+    } finally {
+      if (!signal.aborted) scrollTo(0, top);
+    }
+  }
 
-  restoreLog(); // bring back this tab's earlier log (it survives the post-sort auto-refresh)
-  hookNetwork();
-  mountIfPlaylist();
-
-  // Listen to both YouTube's route event and browser navigation so every SPA transition is covered.
-  // A navigation away from the run's playlist also stops the active sort immediately
-  // (the run's own per-iteration identity check is the backstop).
-  // Stop work that belongs to the old playlist and remount after YouTube SPA navigation.
-  const onNavigate = () => {
-    if (activeRun && currentListId() !== activeRun.listId) activeRun.stop();
-    mountIfPlaylist();
+  // src/store.ts
+  var defaults = {
+    min: 0,
+    max: 0,
+    desc: false,
+    fixed: false,
+    unknownFixed: false,
+    lang: "auto",
+    reload: true,
+    mode: "full",
+    batch: 40,
+    delay: 400
   };
-  document.addEventListener('yt-navigate-finish', () =>
-    setTimeout(onNavigate, 300),
-  );
-  if (
-    window.navigation &&
-    typeof window.navigation.addEventListener === 'function'
-  ) {
-    window.navigation.addEventListener('navigate', () =>
-      setTimeout(onNavigate, 800),
+  function options(s) {
+    return { ...s, min: s.min * 60, max: s.max ? s.max * 60 : Infinity };
+  }
+  var prefix = "yt-sort:";
+  var store = globalThis.chrome?.storage?.local;
+  async function get(key, fallback) {
+    const k = prefix + key;
+    const v = store ? (await store.get(k))[k] : JSON.parse(localStorage.getItem(k) || "null");
+    return v ?? fallback;
+  }
+  async function put(key, value) {
+    const k = prefix + key;
+    if (store) await store.set({ [k]: value });
+    else localStorage.setItem(k, JSON.stringify(value));
+  }
+  async function clear() {
+    if (store) await store.clear();
+    else
+      for (const k of Object.keys(localStorage))
+        if (k.startsWith(prefix)) localStorage.removeItem(k);
+    localStorage.removeItem("ytsort.settings");
+    sessionStorage.removeItem("ytsort:log");
+    sessionStorage.removeItem("yt-sort:log");
+    sessionStorage.removeItem("yt-sort:result");
+  }
+  async function load(id) {
+    const local = await get("prefs:" + id, null);
+    const global = await get("global", null);
+    let legacy = {};
+    if (!global && !local) {
+      try {
+        const old = JSON.parse(localStorage.getItem("ytsort.settings") || "null");
+        if (old)
+          legacy = {
+            desc: old.sortMode === "desc",
+            min: old.filterEnabled ? Math.floor(old.filterMinSec / 60) || 0 : 0,
+            max: old.filterEnabled ? Math.floor(old.filterMaxSec / 60) || 0 : 0,
+            reload: old.reloadAfterSort !== false
+          };
+      } catch {
+      }
+    }
+    const s = { ...defaults, ...legacy, ...global, ...local };
+    if (!Number.isInteger(s.batch) || s.batch < 1 || s.batch > 100)
+      s.batch = defaults.batch;
+    if (!Number.isInteger(s.delay) || s.delay < 100 || s.delay > 5e3)
+      s.delay = defaults.delay;
+    if (!Number.isInteger(s.min) || s.min < 0 || s.min > 6e3) s.min = 0;
+    if (!Number.isInteger(s.max) || s.max < 0 || s.max > 6e3) s.max = 0;
+    if (s.max && s.min > s.max) [s.min, s.max] = [s.max, s.min];
+    return { s, local: !!local };
+  }
+  async function save(id, s, local) {
+    if (!local) await put("global", s);
+    await put("prefs:" + id, local ? s : null);
+  }
+  async function historyFor(id) {
+    const key = "history:" + id;
+    const all = await get(key, []);
+    const recent = all.filter((v) => Date.now() - v.at < 30 * 864e5);
+    if (recent.length !== all.length) await put(key, recent);
+    return recent;
+  }
+  async function backup(id, item) {
+    const key = "history:" + id;
+    const all = await historyFor(id);
+    await put(key, [item, ...all].slice(0, 5));
+    const saved = (await historyFor(id))[0];
+    if (saved?.at !== item.at || JSON.stringify(saved.keys) !== JSON.stringify(item.keys))
+      throw Error("storage");
+  }
+
+  // src/operations.ts
+  function candidates(a, op) {
+    return op === "duplicates" ? duplicates(a) : a.filter((v) => v.reason);
+  }
+  function canRemove(a, target, op) {
+    const keep = new Set(ids(target));
+    const allowed = new Set(ids(candidates(a, op)));
+    return a.every(
+      (v) => keep.has(v.key) || allowed.has(v.key) && (op !== "duplicates" || target.some((x) => x.id === v.id && !x.reason))
     );
   }
-  window.addEventListener('popstate', () => setTimeout(onNavigate, 800));
+  async function apply(list, signal, s, op, before, target, dom, range, tick) {
+    const removing = op === "cleanup" || op === "duplicates";
+    const guard = () => {
+      check(list, signal);
+      const reason = access();
+      if (reason) throw Error(reason);
+    };
+    guard();
+    assertWritable(before);
+    const goal = ids(target);
+    const initial = ids(before);
+    const kept = new Set(goal);
+    const validate = (fresh) => {
+      assertWritable(fresh);
+      if (!same(ids(fresh), initial) || fresh.some(
+        (v, i) => v.id !== before[i].id || v.reason !== before[i].reason || v.seconds !== before[i].seconds
+      ))
+        throw Error("changed");
+      if (removing && !canRemove(fresh, target, op)) throw Error("changed");
+    };
+    tick("checking");
+    const live = dom ? await domRead(list, signal, s.delay) : await read(list, signal);
+    validate(live);
+    guard();
+    if (same(goal, initial)) return live;
+    if (!removing) {
+      await backup(list, {
+        at: Date.now(),
+        operation: op,
+        keys: initial,
+        range
+      }).catch(() => {
+        throw Error("storage");
+      });
+      guard();
+    }
+    if (dom) {
+      if (removing) throw Error("offline");
+      tick("drag", 0, goal.length);
+      await drag(
+        list,
+        signal,
+        live,
+        goal,
+        s.delay,
+        (n, total) => tick("drag", n, total)
+      );
+      throw Error("verify");
+    }
+    let current = live;
+    for (let pass = 0; pass < 3; pass++) {
+      const actions = removing ? current.filter((v) => !kept.has(v.key)).map((v) => ({ action: "ACTION_REMOVE_VIDEO", setVideoId: v.key })) : moves(ids(current), goal);
+      for (let i = 0; i < actions.length; i += s.batch) {
+        guard();
+        const batch = actions.slice(i, i + s.batch);
+        if (removing && i > 0) {
+          const fresh2 = await read(list, signal, true);
+          const done = new Set(actions.slice(0, i).map((x) => x.setVideoId));
+          const expected = current.filter((v) => !done.has(v.key));
+          if (!same(ids(fresh2), ids(expected)) || fresh2.some(
+            (v, j) => v.id !== expected[j].id || v.reason !== expected[j].reason
+          ) || !canRemove(fresh2, target, op))
+            throw Error("changed");
+        }
+        guard();
+        const stage = removing ? "removing" : pass ? "retry" : "sorting";
+        tick(stage, i, actions.length);
+        try {
+          await send(list, signal, batch);
+        } catch (e) {
+          check(list, signal);
+          if (e instanceof Error && ["limit", "login", "rejected"].includes(e.message))
+            throw e;
+          throw Error("verify");
+        }
+        tick(stage, i + batch.length, actions.length);
+        await pause(s.delay, signal);
+      }
+      tick("checking");
+      let fresh;
+      try {
+        fresh = await read(list, signal, removing);
+        assertWritable(fresh);
+      } catch {
+        check(list, signal);
+        throw Error("verify");
+      }
+      guard();
+      if (same(ids(fresh), goal) && fresh.every((v, i) => v.id === target[i].id))
+        return fresh;
+      if (removing || !same(ids(fresh).sort(), [...initial].sort()))
+        throw Error("verify");
+      if (same(ids(fresh), ids(current))) throw Error("verify");
+      current = fresh;
+    }
+    throw Error("verify");
+  }
+
+  // src/ui.ts
+  function el(tag, text = "", cls = "") {
+    const e = document.createElement(tag);
+    e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  }
+  function box(cls, ...children) {
+    const e = el("div", "", cls);
+    e.append(...children);
+    return e;
+  }
+  var paths = {
+    logo: "M3 16V8h4v8zM10 20V4h4v16zM17 18V6h4v12z",
+    settings: "M4 7h5m4 0h7M4 17h9m4 0h3M9 7a2 2 0 1 0 4 0 2 2 0 1 0 -4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0 -4 0",
+    up: "M6 15l6-6 6 6",
+    down: "M6 9l6 6 6-6",
+    close: "M6 6l12 12M6 18L18 6",
+    asc: "M3 6h6M3 12h10M3 18h15",
+    desc: "M3 6h15M3 12h10M3 18h6",
+    download: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+    history: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l3 2",
+    graph: "M5 19v-6M12 19V4M19 19V9",
+    refresh: "M20 10a8 8 0 1 0 -1 7M20 4v6h-6",
+    compact: "M3 5h18v14H3zM3 10h18"
+  };
+  function icon(name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "i-" + name);
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    for (const d of paths[name].split(/(?=M)/)) {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      p.setAttribute("fill", name === "logo" ? "currentColor" : "none");
+      p.setAttribute("stroke", "currentColor");
+      p.setAttribute("stroke-width", "1.8");
+      p.setAttribute("stroke-linecap", "round");
+      p.setAttribute("stroke-linejoin", "round");
+      svg.append(p);
+    }
+    return svg;
+  }
+  function button(label, click, cls = "", glyph = "") {
+    const b = el("button", cls === "icon" ? "" : label, cls);
+    b.type = "button";
+    if (glyph) b.prepend(icon(glyph));
+    if (cls === "icon") {
+      b.title = label;
+      b.setAttribute("aria-label", label);
+    }
+    b.onclick = () => click();
+    return b;
+  }
+  function select(label, items, value) {
+    const e = el("select");
+    e.setAttribute("aria-label", label);
+    for (const [id, text] of items) e.add(new Option(text, id));
+    e.value = value;
+    return e;
+  }
+  function input(type, value, min = 0, max = 6e3) {
+    const e = el("input");
+    e.type = type;
+    if (typeof value === "boolean") e.checked = value;
+    else {
+      e.required = true;
+      e.value = String(value);
+      e.min = String(min);
+      e.max = String(max);
+    }
+    return e;
+  }
+  function field(label, control) {
+    const e = el("label");
+    if (control instanceof HTMLInputElement && control.type === "checkbox")
+      e.append(control, label);
+    else e.append(label, control);
+    return e;
+  }
+  var line = (label, value) => box("line", el("span", label), el("small", value));
+  function pageList(a, render, more) {
+    const root = box("scroll");
+    let i = 0;
+    const add = () => {
+      next.remove();
+      const end = Math.min(i + 60, a.length);
+      while (i < end) {
+        root.append(render(a[i], i));
+        i++;
+      }
+      if (i < a.length) {
+        next.textContent = more + " \xB7 " + (a.length - i);
+        root.append(next);
+      }
+    };
+    const next = button(more, add, "wide");
+    add();
+    return root;
+  }
+
+  // src/panel.css
+  var panel_default = ':host {\n  display: block;\n  min-width: 0;\n  width: 100%;\n  margin: 12px 0;\n  color-scheme: light;\n  --bg: #fff;\n  --surface: #f2f2f2;\n  --hover: #e8e8e8;\n  --text: #101010;\n  --dim: #606060;\n  --border: #0002;\n  --accent: #065fd4;\n  --warn: #885300;\n  --good: #13723d;\n  --danger: #b62320;\n  --main: #101010;\n  --ink: white;\n  --pressed: #303030;\n  font:\n    14px/1.4 Roboto,\n    Arial,\n    sans-serif;\n  text-align: start;\n  color: var(--text);\n  font-variant-numeric: tabular-nums;\n  letter-spacing: normal;\n}\n:host([dark]) {\n  color-scheme: dark;\n  --bg: #212121;\n  --surface: #303030;\n  --hover: #414141;\n  --text: #f5f5f5;\n  --dim: #b9b9b9;\n  --border: #fff2;\n  --accent: #63b4ff;\n  --good: #76db97;\n  --warn: #fac575;\n  --danger: #ff8884;\n  --main: #f4f4f4;\n  --ink: #111;\n  --pressed: #dcdcdc;\n}\n* {\n  box-sizing: border-box;\n}\nsection,\ndialog {\n  background: var(--bg);\n  color: var(--text);\n  border: 1px solid var(--border);\n  border-radius: 18px;\n  padding: 14px;\n}\nsection {\n  container-type: inline-size;\n}\ndialog {\n  width: min(470px, 94vw);\n  max-height: 88dvh;\n  padding: 22px;\n  box-shadow: 0 16px 60px #0004;\n  overscroll-behavior: contain;\n  animation: appear 0.16s ease-out;\n}\ndialog::backdrop {\n  background: #0009;\n}\n@keyframes appear {\n  from {\n    opacity: 0;\n    transform: translateY(6px);\n  }\n}\n@keyframes shimmer {\n  50% {\n    opacity: 0.4;\n  }\n}\n.row,\nheader,\nfooter,\nlabel,\n.line {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  justify-content: space-between;\n}\nheader {\n  gap: 4px;\n}\nfooter {\n  margin-top: 16px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n.line {\n  align-items: flex-start;\n  padding: 9px 0;\n  border-bottom: 1px solid var(--border);\n  overflow-wrap: anywhere;\n}\n.line > span:first-child {\n  flex: 1;\n  min-width: 0;\n}\n.line small {\n  max-width: 46%;\n  text-align: end;\n}\nlabel {\n  cursor: pointer;\n  margin: 11px 0;\n  justify-content: flex-start;\n}\nlabel input:not([type="checkbox"]),\nlabel select {\n  margin-inline-start: auto;\n}\ninput,\nselect,\nbutton {\n  font: inherit;\n  color: inherit;\n  border: 0;\n  background: var(--surface);\n  border-radius: 10px;\n  padding: 8px;\n  min-width: 0;\n}\ninput[type="checkbox"] {\n  width: 17px;\n  height: 17px;\n  flex: none;\n  margin: 0;\n  accent-color: var(--main);\n}\ninput[type="number"] {\n  width: 82px;\n}\nselect {\n  max-width: 100%;\n  cursor: pointer;\n  text-overflow: ellipsis;\n}\nbutton {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  font-weight: 500;\n  cursor: pointer;\n  transition:\n    background 0.15s,\n    transform 0.12s;\n  min-height: 34px;\n  padding: 7px 12px;\n  border-radius: 20px;\n}\nbutton:hover {\n  background: var(--hover);\n}\nbutton:active {\n  transform: scale(0.98);\n}\nbutton:disabled {\n  opacity: 0.48;\n  cursor: default;\n  transform: none;\n}\nbutton.primary {\n  color: var(--ink);\n  background: var(--main);\n  font-weight: 600;\n  min-height: 38px;\n}\nbutton.primary:hover {\n  background: var(--pressed);\n}\nbutton.danger {\n  color: white;\n  background: #ba2722;\n}\nbutton.danger:hover {\n  background: #a01e19;\n}\nbutton.plain,\n.icon {\n  background: transparent;\n  font-size: 13px;\n  padding: 6px;\n}\nbutton.plain:hover,\n.icon:hover {\n  background: var(--surface);\n}\n.icon {\n  width: 32px;\n  flex: none;\n}\nsvg {\n  width: 17px;\n  height: 17px;\n  flex: none;\n}\n.brand {\n  font-size: 16px;\n  font-weight: 700;\n  display: flex;\n  gap: 7px;\n  align-items: center;\n  margin-inline-end: auto;\n  letter-spacing: -0.4px;\n}\n.brand svg {\n  color: #f33;\n  width: 23px;\n  height: 23px;\n}\nsmall,\n.muted,\nsummary {\n  font-size: 13px;\n  color: var(--dim);\n}\nsummary {\n  cursor: pointer;\n  padding: 8px 0;\n}\nh2,\nh3,\np {\n  margin: 0;\n}\nh2 {\n  font-size: 19px;\n}\nh3 {\n  font-size: 14px;\n  margin: 12px 0 6px;\n}\np {\n  margin: 10px 0;\n  overflow-wrap: anywhere;\n}\n.hero {\n  padding: 9px 0 12px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 6px;\n}\n.hero strong {\n  font-size: 22px;\n  letter-spacing: -0.55px;\n  font-weight: 650;\n  display: block;\n}\n.hero small {\n  display: block;\n  margin-top: 1px;\n}\n.segment {\n  display: flex;\n  position: relative;\n  background: var(--surface);\n  border-radius: 12px;\n  padding: 3px;\n}\n.segment:before {\n  content: "";\n  position: absolute;\n  inset: 3px 50% 3px 3px;\n  background: var(--bg);\n  border-radius: 10px;\n  box-shadow: 0 1px 3px #0002;\n  transition: transform 0.18s;\n}\n.segment.reverse:before {\n  transform: translateX(100%);\n}\n.segment button {\n  background: transparent;\n  flex: 1;\n  font-size: 13px;\n  padding: 5px;\n  color: var(--dim);\n  position: relative;\n}\n.segment [aria-pressed="true"] {\n  color: var(--text);\n  font-weight: 600;\n}\n.wide {\n  width: 100%;\n  margin-top: 9px;\n}\n.range {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-top: 8px;\n}\n.range select {\n  flex: 1;\n  font-size: 13px;\n  background: transparent;\n  border: 1px solid var(--border);\n}\n.tools {\n  border-top: 1px solid var(--border);\n  margin-top: 10px;\n  padding-top: 5px;\n  gap: 0;\n  flex-wrap: wrap;\n}\n.tools button {\n  color: var(--dim);\n}\n.warn {\n  color: var(--warn);\n}\n.good {\n  color: var(--good);\n}\n.error {\n  color: var(--danger);\n}\n.link {\n  color: var(--accent);\n}\n.notice {\n  font-size: 13px;\n  margin-top: 8px;\n  animation: appear 0.15s;\n}\n.scroll {\n  max-height: 43dvh;\n  overflow: auto;\n  margin-top: 10px;\n  padding: 0 6px;\n  overscroll-behavior: contain;\n}\n.scroll label {\n  align-items: flex-start;\n  overflow-wrap: anywhere;\n}\n.scroll label small {\n  display: block;\n}\nprogress {\n  accent-color: var(--accent);\n  height: 10px;\n  width: 100%;\n  margin: 8px 0;\n}\n.bars {\n  display: grid;\n  grid-template-columns: auto 1fr auto;\n  gap: 6px 12px;\n  align-items: center;\n  margin: 10px 0;\n  font-size: 13px;\n}\n.skeleton {\n  border-radius: 9px;\n  height: 52px;\n  background: var(--surface);\n  animation: shimmer 1s infinite;\n  margin: 10px 0;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font: 12px/1.5 monospace;\n  max-height: 190px;\n  overflow: auto;\n}\n:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\n@container (max-width:248px) {\n  .hero strong {\n    font-size: 18px;\n  }\n  .segment button {\n    font-size: 12px;\n    gap: 2px;\n  }\n  .tools button.plain svg {\n    display: none;\n  }\n  .brand {\n    font-size: 14px;\n  }\n  .segment svg {\n    display: none;\n  }\n}\n/* Motion */\nsection {\n  position: relative;\n  isolation: isolate;\n  overflow: hidden;\n  transition:\n    border-color 0.25s,\n    box-shadow 0.25s;\n}\nsection::before {\n  content: "";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  pointer-events: none;\n  opacity: 0;\n  background: radial-gradient(\n    220px circle at var(--x, 50%) var(--y, 0),\n    color-mix(in srgb, var(--accent) 16%, transparent),\n    transparent\n  );\n  transition: opacity 0.3s;\n}\nsvg,\nsvg path {\n  transform-box: fill-box;\n  transform-origin: center;\n  transition: transform 0.3s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\n.i-logo path,\n.i-graph path {\n  transform-origin: bottom;\n}\n.i-asc path,\n.i-desc path {\n  transform-origin: left;\n}\nsvg path:nth-child(2) {\n  transition-delay: 0.05s;\n}\nsvg path:nth-child(3) {\n  transition-delay: 0.1s;\n}\nbutton {\n  transition:\n    background 0.18s,\n    color 0.18s,\n    box-shadow 0.18s,\n    transform 0.18s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\nbutton.primary {\n  position: relative;\n  overflow: hidden;\n}\nbutton.primary::after {\n  content: "";\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  background: linear-gradient(\n    105deg,\n    transparent 35%,\n    color-mix(in srgb, var(--ink) 30%, transparent) 50%,\n    transparent 65%\n  );\n  transform: translateX(-100%);\n}\nselect,\ninput {\n  transition:\n    background 0.18s,\n    border-color 0.18s,\n    box-shadow 0.18s;\n}\n.line,\n.scroll label {\n  transition: background 0.18s;\n}\n.segment::before {\n  transition: transform 0.28s cubic-bezier(0.3, 1.3, 0.6, 1);\n}\ndialog::backdrop {\n  animation: fade 0.2s;\n}\n.bars progress {\n  transform-origin: left;\n  animation: grow 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;\n}\n.bars progress:nth-of-type(2) {\n  animation-delay: 0.05s;\n}\n.bars progress:nth-of-type(3) {\n  animation-delay: 0.1s;\n}\n.bars progress:nth-of-type(4) {\n  animation-delay: 0.15s;\n}\n.bars progress:nth-of-type(5) {\n  animation-delay: 0.2s;\n}\n.enter > :not(header) {\n  animation: appear 0.3s ease-out backwards;\n}\n.enter > :nth-child(3) {\n  animation-delay: 0.04s;\n}\n.enter > :nth-child(4) {\n  animation-delay: 0.08s;\n}\n.enter > :nth-child(5) {\n  animation-delay: 0.12s;\n}\n.enter > :nth-child(n + 6) {\n  animation-delay: 0.16s;\n}\n.notice.good,\n.notice.removed {\n  animation: pop 0.4s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\n.busy .i-logo path {\n  animation: equalize 0.8s ease-in-out infinite alternate;\n}\n.busy .i-logo path:nth-child(2) {\n  animation-delay: -0.5s;\n}\n.busy .i-logo path:nth-child(3) {\n  animation-delay: -0.25s;\n}\n@media (hover: hover) {\n  section:hover {\n    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));\n    box-shadow: 0 6px 22px #0002;\n  }\n  section:hover::before {\n    opacity: 1;\n  }\n  .brand:hover .i-logo path:nth-child(1),\n  button:enabled:hover .i-graph path:nth-child(1) {\n    transform: scaleY(1.5);\n  }\n  .brand:hover .i-logo path:nth-child(2),\n  button:enabled:hover .i-graph path:nth-child(2) {\n    transform: scaleY(0.6);\n  }\n  .brand:hover .i-logo path:nth-child(3),\n  button:enabled:hover .i-graph path:nth-child(3) {\n    transform: scaleY(1.2);\n  }\n  button.primary:enabled:hover {\n    transform: translateY(-2px);\n    box-shadow: 0 6px 16px color-mix(in srgb, var(--main) 28%, transparent);\n  }\n  button.primary:enabled:hover::after {\n    transform: translateX(100%);\n    transition: transform 0.6s ease-out;\n  }\n  button:enabled:hover .i-asc path,\n  button:enabled:hover .i-desc path {\n    animation: draw 0.4s ease-out backwards;\n  }\n  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(2) {\n    animation-delay: 0.07s;\n  }\n  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(3) {\n    animation-delay: 0.14s;\n  }\n  .segment button:hover {\n    background: transparent;\n    color: var(--text);\n  }\n  .segment:not(.reverse):has(button:last-child:hover)::before {\n    transform: translateX(5%);\n  }\n  .segment.reverse:has(button:first-of-type:hover)::before {\n    transform: translateX(95%);\n  }\n  .range select:hover {\n    border-color: var(--accent);\n    background: var(--surface);\n  }\n  .tools button:hover {\n    color: var(--text);\n  }\n  button.danger:enabled:hover {\n    box-shadow: 0 4px 14px #ba272255;\n  }\n  button:hover .i-settings {\n    transform: scaleX(-1);\n  }\n  button:hover .i-refresh {\n    transform: rotate(180deg);\n  }\n  button:hover .i-close {\n    transform: rotate(90deg);\n  }\n  button:hover .i-history {\n    transform: rotate(-35deg);\n  }\n  button:hover .i-compact {\n    transform: scaleY(0.75);\n  }\n  button:hover .i-up {\n    transform: translateY(-3px);\n  }\n  button:hover .i-down,\n  button:hover .i-download path:first-child {\n    transform: translateY(3px);\n  }\n  .line:hover,\n  .scroll label:hover {\n    background: color-mix(in srgb, var(--surface) 60%, transparent);\n  }\n}\nbutton:enabled:active,\nbutton.primary:enabled:active {\n  transform: scale(0.96);\n}\n@keyframes fade {\n  from {\n    opacity: 0;\n  }\n}\n@keyframes grow {\n  from {\n    transform: scaleX(0);\n  }\n}\n@keyframes draw {\n  from {\n    transform: scaleX(0.2);\n  }\n}\n@keyframes pop {\n  from {\n    opacity: 0;\n    transform: scale(0.92);\n  }\n}\n@keyframes equalize {\n  from {\n    transform: scaleY(0.45);\n  }\n  to {\n    transform: scaleY(1.15);\n  }\n}\n@media (prefers-reduced-motion: reduce) {\n  *,\n  *::before,\n  *::after,\n  *::backdrop {\n    transition: none !important;\n    animation: none !important;\n  }\n}\n.issues {\n  flex-wrap: wrap;\n  gap: 0;\n  margin-top: 6px;\n}\n.issues button {\n  padding: 5px 3px;\n  font-size: 12px;\n}\n.removed {\n  color: var(--good);\n}\n@container (max-width:240px) {\n  .hero {\n    flex-wrap: wrap;\n  }\n  .hero small {\n    font-size: 12px;\n  }\n  .hero strong {\n    font-size: 16px;\n  }\n  .issues {\n    justify-content: center;\n  }\n  .segment button {\n    overflow-wrap: anywhere;\n  }\n}\n\n.notice:empty {\n  display: none;\n}\n';
+
+  // src/main.ts
+  var messages = {
+    partial: [
+      "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u043F\u043E\u043B\u043D\u044B\u0439 \u0441\u043E\u0441\u0442\u0430\u0432. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0434\u0430\u043D\u043D\u044B\u0435.",
+      "Incomplete playlist. Refresh the data."
+    ],
+    changed: [
+      "\u041F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0441\u044F. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043D\u043E\u0432\u044B\u0439 \u0441\u043F\u0438\u0441\u043E\u043A.",
+      "Playlist changed. Review it again."
+    ],
+    verify: [
+      "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u043E\u0440\u044F\u0434\u043E\u043A \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E.",
+      "Result unconfirmed. Verify the order again."
+    ],
+    rejected: [
+      "YouTube \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u0437\u0430\u043F\u0440\u043E\u0441. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443.",
+      "YouTube rejected the request. Reload the page."
+    ],
+    limit: [
+      "YouTube \u043E\u0433\u0440\u0430\u043D\u0438\u0447\u0438\u043B \u0437\u0430\u043F\u0440\u043E\u0441\u044B. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u043F\u043E\u0437\u0436\u0435.",
+      "YouTube is rate limiting requests. Try later."
+    ],
+    storage: [
+      "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0441\u0432\u043E\u0431\u043E\u0434\u043D\u043E\u0435 \u043C\u0435\u0441\u0442\u043E.",
+      "Unable to save data. Check available storage."
+    ],
+    login: [
+      "\u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0432 YouTube \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u043F\u043E\u043F\u044B\u0442\u043A\u0443.",
+      "Sign in to YouTube and try again."
+    ],
+    stop: ["\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E.", "Stopped."],
+    manual: [
+      "\u0412 \u043C\u0435\u043D\u044E YouTube \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \xAB\u0412\u0440\u0443\u0447\u043D\u0443\u044E\xBB.",
+      "Set YouTube\u2019s sort order to Manual."
+    ],
+    readonly: [
+      "\u0422\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440. \u0420\u0435\u0434\u0430\u043A\u0442\u0438\u0440\u043E\u0432\u0430\u043D\u0438\u0435 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E.",
+      "Read only. Editing is unavailable."
+    ],
+    offline: [
+      "\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 YouTube. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0434\u0430\u043D\u043D\u044B\u0435.",
+      "Could not reach YouTube. Refresh the data."
+    ],
+    checking: ["\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u043C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u2026", "Checking playlist\u2026"],
+    sorting: ["\u0421\u043E\u0440\u0442\u0438\u0440\u0443\u0435\u043C", "Sorting"],
+    retry: ["\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u0441\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u043A\u0430", "Correcting order"],
+    drag: ["\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0430\u0435\u043C \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435", "Moving on page"],
+    removing: ["\u0423\u0434\u0430\u043B\u044F\u0435\u043C", "Removing"],
+    deleted: ["\u0423\u0434\u0430\u043B\u0435\u043D\u043E", "Deleted"],
+    private: ["\u041F\u0440\u0438\u0432\u0430\u0442\u043D\u043E\u0435", "Private"],
+    unavailable: ["\u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u0430", "Unavailable"],
+    sort: ["\u0421\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u043A\u0430", "Sort"],
+    restore: ["\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435", "Restore"],
+    duplicates: ["\u041F\u043E\u0432\u0442\u043E\u0440\u044B", "Duplicates"],
+    cleanup: ["\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E", "Unavailable videos"]
+  };
+  var ranges = [
+    [0, 0],
+    [0, 5],
+    [0, 15],
+    [15, 30],
+    [30, 60],
+    [60, 0]
+  ];
+  var logKey = "yt-sort:log";
+  var Panel = class {
+    host = el("div");
+    root = this.host.attachShadow({ mode: "open" });
+    card = el("section");
+    dialog = el("dialog");
+    status = box("notice");
+    s = { ...defaults };
+    local = false;
+    a = [];
+    dom = false;
+    ready = false;
+    busy = false;
+    message = "";
+    tone = "";
+    id;
+    control = new AbortController();
+    goal = null;
+    interrupted = null;
+    reloadTimer = 0;
+    blocked = "";
+    lastStage = "";
+    didWrite = false;
+    started = 0;
+    shownDesc = false;
+    entered = false;
+    ru() {
+      return this.s.lang === "ru" || this.s.lang === "auto" && /^ru/i.test(document.documentElement.lang || navigator.language);
+    }
+    t = (ru, en) => this.ru() ? ru : en;
+    msg = (key) => this.t(...messages[key] || messages.offline);
+    duration = (n) => {
+      const h = Math.floor(n / 3600), m = Math.floor(n / 60) % 60;
+      return h ? h + this.t(" \u0447 ", " hr ") + m + this.t(" \u043C\u0438\u043D", " min") : m ? m + this.t(" \u043C\u0438\u043D", " min") : n + this.t(" \u0441", " sec");
+    };
+    constructor(id) {
+      this.id = id;
+      this.host.className = "sort-playlist-wrapper";
+      this.status.setAttribute("role", "status");
+      this.status.setAttribute("aria-live", "polite");
+      this.dialog.setAttribute("aria-labelledby", "yt-title");
+      this.dialog.onclick = (e) => {
+        if (e.target === this.dialog) {
+          const r = this.dialog.getBoundingClientRect();
+          if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
+            this.dialog.close();
+        }
+      };
+      this.root.addEventListener(
+        "click",
+        (e) => {
+          if (!e.isTrusted) e.stopImmediatePropagation();
+        },
+        true
+      );
+      this.card.addEventListener("pointermove", (e) => {
+        const r = this.card.getBoundingClientRect();
+        this.card.style.setProperty("--x", e.clientX - r.left + "px");
+        this.card.style.setProperty("--y", e.clientY - r.top + "px");
+      });
+      this.root.append(el("style", panel_default), this.card, this.dialog);
+      this.theme();
+    }
+    theme() {
+      const app = document.querySelector("ytd-app");
+      this.host.toggleAttribute(
+        "dark",
+        document.documentElement.hasAttribute("dark") || !!app?.hasAttribute("dark") || getComputedStyle(document.documentElement).colorScheme === "dark"
+      );
+    }
+    async start() {
+      try {
+        Object.assign(this, await load(this.id));
+        const result = JSON.parse(
+          sessionStorage.getItem("yt-sort:result") || "null"
+        );
+        if (result?.id === this.id && Date.now() - result.at < 3e4) {
+          this.message = (result.removing ? this.t("\u2713 \u0423\u0434\u0430\u043B\u0435\u043D\u043E \u0438 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043E \xB7 ", "\u2713 Removed and verified \xB7 ") : this.t("\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \xB7 ", "\u2713 Order verified \xB7 ")) + result.count;
+          this.tone = result.removing ? "removed" : "good";
+        }
+        sessionStorage.removeItem("yt-sort:result");
+      } catch {
+        this.message = this.msg("storage");
+      }
+      if (this.host.isConnected) await this.refresh(false, true);
+    }
+    dispose() {
+      this.control.abort();
+      clearTimeout(this.reloadTimer);
+      this.dialog.close();
+      this.host.remove();
+    }
+    logs() {
+      return sessionStorage.getItem(logKey) || "";
+    }
+    log(text) {
+      try {
+        sessionStorage.setItem(
+          logKey,
+          (this.logs() + "\n" + (/* @__PURE__ */ new Date()).toLocaleTimeString() + " " + text).slice(-8e3)
+        );
+      } catch {
+      }
+    }
+    notify(text, tone = "") {
+      this.message = text;
+      this.tone = tone;
+      this.status.textContent = text;
+      this.status.className = "notice " + tone;
+      if (text) this.log(text);
+    }
+    persist() {
+      clearTimeout(this.reloadTimer);
+      save(this.id, this.s, this.local).catch(
+        () => this.notify(this.msg("storage"), "error")
+      );
+      this.render();
+    }
+    async refresh(forceDom = false, initial = false) {
+      if (this.busy) return;
+      clearTimeout(this.reloadTimer);
+      this.busy = true;
+      this.ready = false;
+      this.control = new AbortController();
+      const signal = this.control.signal;
+      this.render();
+      this.status.textContent = this.msg("checking");
+      try {
+        if (!forceDom && !config().context)
+          await new Promise((ok) => setTimeout(ok, 400));
+        check(this.id, signal);
+        this.dom = forceDom || !config().context;
+        this.a = this.dom ? await domRead(this.id, signal, this.s.delay) : await read(this.id, signal);
+        check(this.id, signal);
+        this.ready = true;
+        if (this.goal) {
+          if (same(ids(this.a), this.goal) && !this.dom) {
+            this.notify(
+              this.interrupted === "cleanup" || this.interrupted === "duplicates" ? this.t("\u2713 \u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E", "\u2713 Removal verified") : this.t("\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D", "\u2713 Order verified"),
+              this.interrupted === "cleanup" || this.interrupted === "duplicates" ? "removed" : "good"
+            );
+            this.goal = null;
+          } else this.notify(this.msg("verify"), "warn");
+        } else if (!initial || !["good", "removed"].includes(this.tone))
+          this.notify(
+            this.dom ? this.t(
+              "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C. \u0414\u0430\u043D\u043D\u044B\u0435 \u0441\u043E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B.",
+              "Fallback mode. Data from page."
+            ) : ""
+          );
+      } catch (e) {
+        this.notify(
+          this.msg(signal.aborted ? "stop" : e.message),
+          "error"
+        );
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    }
+    show(title, ...children) {
+      const h = el("h2", title);
+      h.id = "yt-title";
+      const close = button(
+        this.t("\u0417\u0430\u043A\u0440\u044B\u0442\u044C", "Close"),
+        () => this.dialog.close(),
+        "icon",
+        "close"
+      );
+      this.dialog.replaceChildren(box("row", h, close), ...children);
+      if (!this.dialog.open) this.dialog.showModal();
+      this.dialog.scrollTop = 0;
+      close.focus();
+    }
+    footer(...buttons) {
+      const f = el("footer");
+      f.append(
+        button(this.t("\u041E\u0442\u043C\u0435\u043D\u0430", "Cancel"), () => this.dialog.close()),
+        ...buttons
+      );
+      return f;
+    }
+    countUp(target, total) {
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      const start = performance.now();
+      const frame = (now) => {
+        const p = Math.min(1, Math.max(0, now - start) / 600);
+        target.textContent = this.duration(
+          Math.round(total * (1 - (1 - p) ** 3))
+        );
+        if (p < 1 && target.isConnected) requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }
+    rangeLabel() {
+      const { min, max } = this.s;
+      if (!min && !max) return this.t("\u0412\u0441\u0435 \u0432\u0438\u0434\u0435\u043E", "All videos");
+      return (min && max ? min + "\u2013" + max : min ? this.t("\u041E\u0442 ", "From ") + min : this.t("\u0414\u043E ", "Up to ") + max) + this.t(" \u043C\u0438\u043D", " min");
+    }
+    render() {
+      const t = this.t, s = this.s, a = this.a, data = stats(a);
+      const collapsed = s.mode === "closed", full = s.mode === "full";
+      const focused = this.root.activeElement?.getAttribute("aria-label") || this.root.activeElement?.textContent;
+      this.card.replaceChildren();
+      this.card.classList.toggle("busy", this.busy);
+      const enter = this.ready && !this.busy && !this.entered;
+      this.card.classList.toggle("enter", enter);
+      this.entered = this.ready && !this.busy;
+      this.host.lang = this.dialog.lang = this.card.lang = this.ru() ? "ru" : "en";
+      const brand = box("brand", icon("logo"), "yt-sort");
+      const head = el("header");
+      head.append(brand);
+      if (!this.busy && !collapsed) {
+        head.append(
+          button(
+            t("\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438", "Settings"),
+            () => this.settings(),
+            "icon",
+            "settings"
+          ),
+          button(
+            full ? t("\u041A\u043E\u043C\u043F\u0430\u043A\u0442\u043D\u043E", "Compact") : t("\u041F\u043E\u0434\u0440\u043E\u0431\u043D\u0435\u0435", "Expand"),
+            () => {
+              s.mode = full ? "compact" : "full";
+              this.persist();
+            },
+            "icon",
+            "compact"
+          )
+        );
+      }
+      if (!this.busy) {
+        if (collapsed && this.ready)
+          head.append(el("small", a.length + " \xB7 " + this.duration(data.total)));
+        const fold = button(
+          collapsed ? t("\u0420\u0430\u0437\u0432\u0435\u0440\u043D\u0443\u0442\u044C", "Open") : t("\u0421\u0432\u0435\u0440\u043D\u0443\u0442\u044C", "Collapse"),
+          () => {
+            s.mode = collapsed ? "full" : "closed";
+            this.persist();
+          },
+          "icon",
+          collapsed ? "down" : "up"
+        );
+        fold.setAttribute("aria-expanded", String(!collapsed));
+        head.append(fold);
+      }
+      this.card.append(head);
+      this.status.textContent = this.message;
+      this.status.className = "notice " + this.tone;
+      if (this.busy) {
+        if (!this.ready) this.card.append(box("skeleton"));
+        this.card.append(
+          this.status,
+          button(
+            t("\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", "Stop"),
+            () => {
+              this.control.abort();
+              this.notify(t("\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u043C\u2026", "Stopping\u2026"));
+            },
+            "wide"
+          )
+        );
+        return;
+      }
+      if (collapsed) return;
+      const refresh = button(
+        t("\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435", "Refresh data"),
+        () => this.refresh(),
+        "icon",
+        "refresh"
+      );
+      if (!this.ready) {
+        this.card.append(
+          this.status,
+          button(
+            t("\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0443", "Retry loading"),
+            () => this.refresh(),
+            "wide"
+          )
+        );
+        if (!this.dom && !this.goal && !access())
+          this.card.append(
+            button(
+              t("\u041F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u0441\u043E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B", "Read from page"),
+              () => this.refresh(true),
+              "plain wide"
+            )
+          );
+        return;
+      }
+      if (full) {
+        const total = el("strong", this.duration(data.total));
+        if (enter) this.countUp(total, data.total);
+        const hero = box(
+          "hero",
+          box(
+            "",
+            total,
+            el(
+              "small",
+              data.n ? t("\u0412 \u0441\u0440\u0435\u0434\u043D\u0435\u043C ", "Average ") + this.duration(data.avg) : t("\u041D\u0435\u0442 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u0438", "No durations")
+            )
+          ),
+          box(
+            "",
+            el("strong", String(a.length)),
+            el("small", t("\u0412\u0438\u0434\u0435\u043E", "Videos"))
+          ),
+          button(
+            t("\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430", "Statistics"),
+            () => this.statistics(),
+            "icon",
+            "graph"
+          )
+        );
+        this.card.append(hero);
+      } else
+        this.card.append(
+          box(
+            "row",
+            el(
+              "small",
+              a.length + t(" \u0432\u0438\u0434\u0435\u043E \xB7 ", " videos \xB7 ") + this.duration(data.total)
+            ),
+            refresh
+          )
+        );
+      this.blocked = access();
+      if (!complete(a, null) && a.length) this.blocked = "partial";
+      if (!a.length)
+        this.card.append(el("p", t("\u041F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 \u043F\u0443\u0441\u0442", "Empty playlist")));
+      else if (this.blocked)
+        this.card.append(el("p", this.msg(this.blocked), "muted"));
+      else if (a.length === 1)
+        this.card.append(
+          el(
+            "p",
+            t("\u0414\u043B\u044F \u0441\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u043A\u0438 \u043D\u0443\u0436\u043D\u043E \u0434\u0432\u0430 \u0432\u0438\u0434\u0435\u043E", "Sorting requires two videos")
+          )
+        );
+      else {
+        const segment = box("segment" + (this.shownDesc ? " reverse" : ""));
+        for (const desc of [false, true]) {
+          const b = button(
+            desc ? t("\u0414\u043B\u0438\u043D\u043D\u044B\u0435", "Longest first") : t("\u041A\u043E\u0440\u043E\u0442\u043A\u0438\u0435", "Shortest first"),
+            () => {
+              s.desc = desc;
+              this.persist();
+            },
+            "",
+            desc ? "desc" : "asc"
+          );
+          b.setAttribute("aria-pressed", String(desc === s.desc));
+          segment.append(b);
+        }
+        const choices = ranges.map(([min, max], i) => [
+          String(i),
+          i === 0 ? t("\u0412\u0441\u0435 \u0432\u0438\u0434\u0435\u043E", "All videos") : (min && max ? min + "\u2013" + max : min ? t("\u041E\u0442 ", "From ") + min : t("\u0414\u043E ", "Up to ") + max) + t(" \u043C\u0438\u043D", " min")
+        ]);
+        const idx = ranges.findIndex(
+          ([min, max]) => min === s.min && max === s.max
+        );
+        if (idx < 0) choices.push(["-1", this.rangeLabel()]);
+        choices.push(["custom", t("\u0421\u0432\u043E\u0439 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D\u2026", "Custom range\u2026")]);
+        const range = select(t("\u0414\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C", "Duration"), choices, String(idx));
+        range.onchange = () => {
+          if (range.value === "custom") {
+            range.value = String(idx);
+            this.custom();
+            return;
+          }
+          [s.min, s.max] = ranges[Number(range.value)];
+          this.persist();
+        };
+        const rule = options(s);
+        const match = a.filter((v) => eligible(v, rule));
+        this.card.append(segment, box("range", range));
+        if (this.shownDesc !== s.desc) {
+          segment.getBoundingClientRect();
+          segment.classList.toggle("reverse", s.desc);
+          this.shownDesc = s.desc;
+        }
+        if (idx !== 0 || !match.length)
+          this.card.append(
+            el(
+              "p",
+              match.length ? t("\u041F\u043E\u0434\u0445\u043E\u0434\u0438\u0442 ", "Matches ") + match.length + " / " + a.length + " \xB7 " + this.duration(stats(match).total) : t(
+                "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u0435 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D. \u041F\u043E\u0434\u0445\u043E\u0434\u044F\u0449\u0438\u0445 \u0432\u0438\u0434\u0435\u043E \u043D\u0435\u0442.",
+                "No matches. Change the range."
+              ),
+              "muted"
+            )
+          );
+        const sort = button(
+          t("\u0421\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C", "Sort playlist"),
+          () => this.preview(order(a, options(s)), "sort", false),
+          "primary wide",
+          s.desc ? "desc" : "asc"
+        );
+        sort.disabled = !match.length;
+        this.card.append(sort);
+      }
+      this.card.append(this.status);
+      if (this.goal)
+        this.card.append(
+          button(
+            t("\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E", "Verify again"),
+            () => this.refresh(),
+            "plain link wide"
+          )
+        );
+      if (this.goal && !this.blocked && this.interrupted && !["cleanup", "duplicates"].includes(this.interrupted) && same([...this.goal].sort(), ids(a).sort())) {
+        this.card.append(
+          button(
+            t("\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C", "Resume"),
+            async () => {
+              const goal = this.goal, op = this.interrupted;
+              await this.refresh();
+              if (this.goal && this.ready && same([...goal].sort(), ids(this.a).sort()))
+                this.preview(
+                  restore(this.a, goal),
+                  op,
+                  true,
+                  t(
+                    "\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u043E\u0439 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u0438",
+                    "Resume interrupted operation"
+                  )
+                );
+            },
+            "wide"
+          )
+        );
+      }
+      if (this.tone === "good" && !this.blocked)
+        this.card.append(
+          button(
+            t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u0435\u0436\u043D\u0438\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A", "Undo sort"),
+            () => this.history(),
+            "plain link wide"
+          )
+        );
+      if (full) {
+        const links = box("row issues");
+        for (const op of ["cleanup", "duplicates"]) {
+          const list = candidates(a, op);
+          if (list.length)
+            links.append(
+              button(
+                this.msg(op) + " \xB7 " + list.length,
+                () => this.cleanup(op),
+                "plain warn"
+              )
+            );
+        }
+        if (links.childElementCount) this.card.append(links);
+      }
+      const tools = box(
+        "row tools",
+        button(
+          t("\u042D\u043A\u0441\u043F\u043E\u0440\u0442", "Export"),
+          () => this.exportDialog(),
+          "plain",
+          "download"
+        ),
+        button(t("\u0418\u0441\u0442\u043E\u0440\u0438\u044F", "History"), () => this.history(), "plain", "history")
+      );
+      if (full) tools.append(refresh);
+      this.card.append(tools);
+      if (focused && !this.dialog.open)
+        Array.from(this.card.querySelectorAll("button,select")).find(
+          (b) => (b.getAttribute("aria-label") || b.textContent) === focused
+        )?.focus({ preventScroll: true });
+    }
+    custom() {
+      const t = this.t, s = this.s, min = input("number", s.min), max = input("number", s.max || 60, 1);
+      const save2 = button(
+        t("\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C", "Apply"),
+        () => {
+          max.setCustomValidity(
+            min.valueAsNumber > max.valueAsNumber ? t("\u0423\u0432\u0435\u043B\u0438\u0447\u044C\u0442\u0435 \u0432\u0435\u0440\u0445\u043D\u044E\u044E \u0433\u0440\u0430\u043D\u0438\u0446\u0443", "Increase maximum") : ""
+          );
+          if (!min.reportValidity() || !max.reportValidity()) return;
+          s.min = min.valueAsNumber;
+          s.max = max.valueAsNumber;
+          this.dialog.close();
+          this.persist();
+        },
+        "primary"
+      );
+      this.show(
+        t("\u0421\u0432\u043E\u0439 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D", "Custom range"),
+        field(t("\u041E\u0442, \u043C\u0438\u043D", "Min, minutes"), min),
+        field(t("\u0414\u043E, \u043C\u0438\u043D", "Max, minutes"), max),
+        this.footer(save2)
+      );
+    }
+    settings(s = { ...this.s }) {
+      const t = this.t;
+      const locale = select(
+        t("\u042F\u0437\u044B\u043A", "Language"),
+        [
+          ["auto", t("\u0410\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438", "Automatic")],
+          ["ru", "\u0420\u0443\u0441\u0441\u043A\u0438\u0439"],
+          ["en", "English"]
+        ],
+        s.lang
+      );
+      const local = input("checkbox", this.local);
+      const toggle = (key, label) => {
+        const c = input("checkbox", s[key]);
+        c.onchange = () => s[key] = c.checked;
+        return field(label, c);
+      };
+      const advanced = el("details"), delay = input("number", s.delay, 100, 5e3), batch = input("number", s.batch, 1, 100);
+      advanced.append(
+        el("summary", t("\u0420\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u043D\u044B\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438", "Advanced")),
+        field(
+          t("\u041F\u0430\u0443\u0437\u0430 \u043C\u0435\u0436\u0434\u0443 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F\u043C\u0438, \u043C\u0441", "Delay between batches, ms"),
+          delay
+        ),
+        field(t("\u0414\u0435\u0439\u0441\u0442\u0432\u0438\u0439 \u0432 \u0437\u0430\u043F\u0440\u043E\u0441\u0435", "Actions per request"), batch),
+        el(
+          "small",
+          t(
+            "\u041F\u0440\u0438 \u043D\u0435\u043F\u043E\u043B\u043D\u043E\u043C \u0441\u043F\u0438\u0441\u043A\u0435 \u0437\u0430\u043F\u0438\u0441\u044C \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u0430.",
+            "Incomplete lists cannot be modified."
+          )
+        )
+      );
+      const diagnostics = el("details");
+      diagnostics.append(
+        el("summary", t("\u0414\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0430", "Diagnostics")),
+        el("pre", this.logs() || "\u2014"),
+        button(t("\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0436\u0443\u0440\u043D\u0430\u043B", "Copy log"), () => this.copy(this.logs()))
+      );
+      const clearData = button(
+        t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435", "Clear local data"),
+        () => this.show(
+          t("\u041E\u0447\u0438\u0441\u0442\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435?", "Clear data?"),
+          el(
+            "p",
+            t(
+              "\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0432\u0441\u0435\u0445 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432 \u0431\u0443\u0434\u0443\u0442 \u0443\u0434\u0430\u043B\u0435\u043D\u044B.",
+              "History and preferences for all lists will be deleted."
+            )
+          ),
+          this.footer(
+            button(
+              t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C", "Delete"),
+              async () => {
+                try {
+                  await clear();
+                } catch {
+                  this.dialog.append(el("p", this.msg("storage"), "error"));
+                  return;
+                }
+                this.goal = null;
+                this.s = { ...defaults };
+                this.local = false;
+                sessionStorage.removeItem(logKey);
+                this.message = "";
+                this.tone = "";
+                this.dialog.close();
+                this.render();
+              },
+              "danger"
+            )
+          )
+        ),
+        "plain error"
+      );
+      const commit = button(
+        t("\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C", "Save"),
+        () => {
+          if (!batch.checkValidity() || !delay.checkValidity()) {
+            advanced.open = true;
+            batch.reportValidity();
+            delay.reportValidity();
+            return;
+          }
+          if (locale.value !== this.s.lang) {
+            this.message = "";
+            this.tone = "";
+          }
+          this.s = {
+            ...s,
+            lang: locale.value,
+            batch: batch.valueAsNumber,
+            delay: delay.valueAsNumber
+          };
+          this.local = local.checked;
+          this.dialog.close();
+          this.persist();
+        },
+        "primary"
+      );
+      this.show(
+        t("\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438", "Settings"),
+        field(t("\u042F\u0437\u044B\u043A", "Language"), locale),
+        field(
+          t(
+            "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u044D\u0442\u043E\u0433\u043E \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u0430",
+            "Use playlist-specific preferences"
+          ),
+          local
+        ),
+        toggle(
+          "reload",
+          t("\u041E\u0431\u043D\u043E\u0432\u043B\u044F\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0441\u043B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439", "Reload after changes")
+        ),
+        toggle(
+          "fixed",
+          t(
+            "\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u0432\u0438\u0434\u0435\u043E \u0432\u043D\u0435 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D\u0430 \u043D\u0430 \u043C\u0435\u0441\u0442\u0430\u0445",
+            "Keep out-of-range videos in place"
+          )
+        ),
+        toggle(
+          "unknownFixed",
+          t(
+            "\u041D\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0430\u0442\u044C \u0432\u0438\u0434\u0435\u043E \u0431\u0435\u0437 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u0438 \u0438 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0435",
+            "Keep unavailable and untimed videos in place"
+          )
+        ),
+        el(
+          "small",
+          t(
+            "\u041E\u0441\u0442\u0430\u043B\u044C\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E \u043F\u043E\u043F\u0430\u0434\u0430\u044E\u0442 \u0432 \u043A\u043E\u043D\u0435\u0446. \u041F\u0440\u0438 \u0440\u0430\u0432\u043D\u043E\u0439 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u0438 \u043F\u043E\u0440\u044F\u0434\u043E\u043A \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F.",
+            "Other excluded videos move to the end. Ties retain their order."
+          )
+        ),
+        advanced,
+        diagnostics,
+        clearData,
+        this.footer(
+          button(t("\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C", "Reset"), () => this.settings({ ...defaults })),
+          commit
+        )
+      );
+    }
+    statistics() {
+      const t = this.t, d = stats(this.a);
+      const bars = box("bars");
+      d.bins.forEach((n, i) => {
+        const label = ["< 5", "5\u201315", "15\u201330", "30\u201360", "60+"][i] + t(" \u043C\u0438\u043D", " min");
+        const p = el("progress");
+        p.max = Math.max(1, ...d.bins);
+        p.value = n;
+        p.setAttribute("aria-label", label);
+        bars.append(el("span", label), p, el("span", String(n)));
+      });
+      const speed = select(
+        t("\u0421\u043A\u043E\u0440\u043E\u0441\u0442\u044C", "Speed"),
+        [1, 1.25, 1.5, 1.75, 2].map((n) => [String(n), n + "\xD7"]),
+        "1"
+      );
+      const time = el("strong", clock(d.total));
+      speed.onchange = () => time.textContent = clock(Math.round(d.total / Number(speed.value)));
+      this.show(
+        t("\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430", "Statistics"),
+        line(
+          t("\u0418\u0437\u0432\u0435\u0441\u0442\u043D\u0430 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C", "Timed videos"),
+          d.n + " / " + this.a.length
+        ),
+        bars,
+        line(t("\u0421\u0440\u0435\u0434\u043D\u044F\u044F", "Average"), clock(d.avg)),
+        line(t("\u041C\u0435\u0434\u0438\u0430\u043D\u0430", "Median"), clock(d.median)),
+        line(
+          t("\u041C\u0438\u043D\u0438\u043C\u0443\u043C / \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C", "Shortest / longest"),
+          d.n ? clock(d.min) + " / " + clock(d.max) : "\u2014"
+        ),
+        box("row", field(t("\u0421\u043A\u043E\u0440\u043E\u0441\u0442\u044C", "Speed"), speed), time)
+      );
+    }
+    async copy(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        this.dialog.close();
+        this.notify(this.t("\u2713 \u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E", "\u2713 Copied"));
+        this.render();
+      } catch {
+        this.dialog.append(
+          el(
+            "p",
+            this.t("\u041D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043A \u0431\u0443\u0444\u0435\u0440\u0443 \u043E\u0431\u043C\u0435\u043D\u0430", "Clipboard unavailable"),
+            "error"
+          )
+        );
+      }
+    }
+    download(format, a = this.a) {
+      const file = new Blob([serialize(a, format, this.id)], {
+        type: {
+          csv: "text/csv",
+          json: "application/json",
+          md: "text/markdown"
+        }[format] || "text/plain"
+      });
+      const link = el("a");
+      link.href = URL.createObjectURL(file);
+      link.download = "yt-sort_" + this.id + "_" + (/* @__PURE__ */ new Date()).toISOString().slice(0, 10) + "." + format;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 3e4);
+    }
+    exportDialog() {
+      const t = this.t;
+      const format = select(
+        t("\u0424\u043E\u0440\u043C\u0430\u0442", "Format"),
+        [
+          ["csv", "CSV \xB7 Excel"],
+          ["json", "JSON"],
+          ["txt", t("TXT \xB7 \u0441\u0441\u044B\u043B\u043A\u0438", "TXT \xB7 links")],
+          ["md", "Markdown"]
+        ],
+        "csv"
+      );
+      this.show(
+        t("\u042D\u043A\u0441\u043F\u043E\u0440\u0442", "Export"),
+        el(
+          "p",
+          this.a.length + t(" \u0432\u0438\u0434\u0435\u043E \xB7 \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u0441\u043D\u0438\u043C\u043E\u043A", " videos \xB7 current snapshot")
+        ),
+        field(t("\u0424\u043E\u0440\u043C\u0430\u0442", "Format"), format),
+        this.footer(
+          button(
+            t("\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Copy list"),
+            () => this.copy(serialize(this.a, "copy", this.id))
+          ),
+          button(
+            t("\u0421\u043A\u0430\u0447\u0430\u0442\u044C", "Download"),
+            () => {
+              this.download(format.value);
+              this.dialog.close();
+            },
+            "primary"
+          )
+        )
+      );
+    }
+    preview(target, op, show = true, note = "") {
+      const t = this.t, a = this.a, keys = ids(a), goal = ids(target);
+      if (same(keys, goal)) {
+        this.dialog.close();
+        this.notify(
+          t(
+            "\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u0443\u0436\u0435 \u043F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439. \u0418\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043D\u0435 \u043D\u0443\u0436\u043D\u044B.",
+            "\u2713 Already in order. No changes needed."
+          )
+        );
+        this.render();
+        return;
+      }
+      if (!show) {
+        void this.run(op, target);
+        return;
+      }
+      const positions = new Map(keys.map((key, i) => [key, i + 1]));
+      const changed = target.filter((v, i) => v.key !== keys[i]).length;
+      const rows = pageList(
+        target,
+        (v, i) => line(
+          positions.get(v.key) + " \u2192 " + (i + 1) + " \xB7 " + (v.title || v.id || "\u2014"),
+          v.seconds === null ? "\u2014" : clock(v.seconds)
+        ),
+        t("\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u0435\u0449\u0451", "Show more")
+      );
+      this.show(
+        this.msg(op),
+        el(
+          "p",
+          note || this.rangeLabel() + " \xB7 " + (this.s.desc ? t("\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0434\u043B\u0438\u043D\u043D\u044B\u0435", "Longest first") : t("\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u043A\u043E\u0440\u043E\u0442\u043A\u0438\u0435", "Shortest first"))
+        ),
+        line(
+          t("\u0418\u0437\u043C\u0435\u043D\u044F\u0442 \u043F\u043E\u0437\u0438\u0446\u0438\u044E", "Changing position"),
+          changed + " / " + a.length
+        ),
+        line(
+          t("\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0439", "Moves"),
+          this.dom ? "\u2014" : String(moves(keys, goal).length)
+        ),
+        el(
+          "p",
+          t(
+            "\u0411\u044B\u043B\u043E \u2192 \u0441\u0442\u0430\u043D\u0435\u0442. \u041F\u0435\u0440\u0435\u0434 \u0437\u0430\u043F\u0438\u0441\u044C\u044E \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u043C \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A.",
+            "Before \u2192 after. The current order will be saved first."
+          ),
+          "muted"
+        ),
+        rows,
+        this.footer(
+          button(
+            t("\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C", "Apply order"),
+            () => this.run(op, target),
+            "primary"
+          )
+        )
+      );
+    }
+    async history() {
+      const t = this.t;
+      const entries = await historyFor(this.id).catch(() => null);
+      if (!entries) {
+        this.notify(this.msg("storage"), "error");
+        this.render();
+        return;
+      }
+      if (!this.host.isConnected || this.busy) return;
+      const rows = box("scroll");
+      for (const entry of entries) {
+        const target = restore(this.a, entry.keys);
+        const title = new Date(entry.at).toLocaleString(this.ru() ? "ru" : "en") + " \xB7 " + entry.keys.length;
+        const old = new Set(entry.keys), added = this.a.filter((v) => !old.has(v.key)).length, missing = old.size - this.a.length + added;
+        const b = button(
+          t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C", "Restore"),
+          () => this.preview(
+            target,
+            "restore",
+            true,
+            t(
+              "\u041D\u043E\u0432\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u043D\u0430 \u0441\u0432\u043E\u0438\u0445 \u043C\u0435\u0441\u0442\u0430\u0445 \u2014 ",
+              "New entries kept in place \u2014 "
+            ) + added + t(". \u041F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0445 \u2014 ", ". Missing entries skipped \u2014 ") + missing
+          )
+        );
+        b.disabled = !!this.blocked || same(ids(target), ids(this.a));
+        rows.append(
+          el("p", title),
+          box(
+            "line",
+            el("small", this.msg(entry.operation) + " \xB7 " + entry.range),
+            b
+          )
+        );
+      }
+      this.show(
+        t("\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u043F\u043E\u0440\u044F\u0434\u043A\u0430", "Order history"),
+        el(
+          "p",
+          t(
+            "\u0414\u043E \u043F\u044F\u0442\u0438 \u043A\u043E\u043F\u0438\u0439 \u0437\u0430 30 \u0434\u043D\u0435\u0439. \u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0437\u0430\u043F\u0438\u0441\u0438 \u043D\u0435 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u044E\u0442\u0441\u044F.",
+            "Up to five snapshots for 30 days. Deleted entries cannot be restored."
+          ),
+          "muted"
+        ),
+        entries.length ? rows : el("p", t("\u0417\u0434\u0435\u0441\u044C \u043F\u043E\u044F\u0432\u044F\u0442\u0441\u044F \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u044B\u0435 \u043A\u043E\u043F\u0438\u0438", "No snapshots yet"))
+      );
+    }
+    cleanup(op) {
+      const t = this.t, dup = op === "duplicates", list = candidates(this.a, op), selected = /* @__PURE__ */ new Set();
+      const positions = new Map(this.a.map((v, i) => [v.key, i + 1]));
+      const remove = button(
+        "",
+        () => this.run(
+          op,
+          this.a.filter((v) => !selected.has(v.key))
+        ),
+        "danger"
+      );
+      const available = !this.blocked && !this.dom;
+      const update = () => {
+        remove.textContent = t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C ", "Remove ") + selected.size + " / " + list.length;
+        remove.disabled = !available || !selected.size;
+      };
+      const rows = box("scroll");
+      const render = () => {
+        rows.replaceChildren(
+          pageList(
+            list,
+            (v) => {
+              const check2 = input("checkbox", selected.has(v.key));
+              check2.disabled = !available;
+              check2.onchange = () => {
+                if (check2.checked) selected.add(v.key);
+                else selected.delete(v.key);
+                if (dup && list.filter((x) => x.id === v.id).every((x) => selected.has(x.key))) {
+                  check2.checked = false;
+                  selected.delete(v.key);
+                }
+                update();
+              };
+              const label = el("label"), title = el(
+                "span",
+                "#" + positions.get(v.key) + " " + (v.title || v.id || "\u2014")
+              );
+              title.append(el("small", dup ? v.id : this.msg(v.reason)));
+              label.append(check2, title);
+              return label;
+            },
+            t("\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u0435\u0449\u0451", "Show more")
+          )
+        );
+        update();
+      };
+      render();
+      const actions = box("row");
+      if (available) {
+        if (dup)
+          for (const last of [false, true])
+            actions.append(
+              button(
+                last ? t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435", "Keep last") : t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u0435\u0440\u0432\u044B\u0435", "Keep first"),
+                () => {
+                  selected.clear();
+                  const seen = /* @__PURE__ */ new Set();
+                  for (const v of last ? [...list].reverse() : list) {
+                    if (seen.has(v.id)) selected.add(v.key);
+                    seen.add(v.id);
+                  }
+                  render();
+                }
+              )
+            );
+        else
+          actions.append(
+            button(t("\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435", "Select deleted"), () => {
+              selected.clear();
+              for (const v of list)
+                if (v.reason === "deleted") selected.add(v.key);
+              render();
+            })
+          );
+      }
+      this.show(
+        this.msg(op),
+        el(
+          "p",
+          available ? t(
+            "\u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u0438\u0437 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u0430 \u043D\u0435\u043E\u0431\u0440\u0430\u0442\u0438\u043C\u043E. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u044B\u0435 \u0437\u0430\u043F\u0438\u0441\u0438.",
+            "Removal from this playlist cannot be undone. Review your selection."
+          ) : this.dom ? t(
+            "\u041E\u0447\u0438\u0441\u0442\u043A\u0430 \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0441\u043E\u0435\u0434\u0438\u043D\u0435\u043D\u0438\u044F \u0441 YouTube",
+            "Connect to YouTube to remove videos"
+          ) : this.msg("readonly"),
+          "warn"
+        ),
+        actions,
+        rows,
+        button(
+          t("\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Save list"),
+          () => this.download("json", list),
+          "plain link"
+        ),
+        this.footer(remove)
+      );
+    }
+    tick = (stage, n = 0, total = 0) => {
+      if (["sorting", "retry", "removing", "drag"].includes(stage))
+        this.didWrite = true;
+      const text = this.msg(stage);
+      if (this.lastStage !== stage) {
+        this.started = Date.now();
+        this.log(text);
+        this.lastStage = stage;
+      }
+      this.status.replaceChildren(
+        el("span", text + (total ? " \xB7 " + n + " / " + total : ""))
+      );
+      const progress = el("progress");
+      progress.setAttribute("aria-label", text);
+      if (total) {
+        progress.max = total;
+        progress.value = n;
+      }
+      this.status.append(progress);
+      const elapsed = Date.now() - this.started;
+      if (n > 0 && n < total && elapsed > 3e3 && stage !== "drag")
+        this.status.append(
+          el(
+            "small",
+            "\u2248 " + this.duration(Math.round(elapsed / 1e3 * (total - n) / n))
+          )
+        );
+    };
+    async run(op, target) {
+      if (this.busy || !this.ready || !this.host.isConnected) return;
+      this.dialog.close();
+      clearTimeout(this.reloadTimer);
+      this.busy = true;
+      this.tone = "";
+      this.lastStage = "";
+      this.didWrite = false;
+      this.goal = ids(target);
+      this.interrupted = op;
+      this.control = new AbortController();
+      const signal = this.control.signal;
+      this.render();
+      const t = this.t, removing = op === "cleanup" || op === "duplicates";
+      const details = this.rangeLabel() + " \xB7 " + (this.s.desc ? t("\u0414\u043B\u0438\u043D\u043D\u044B\u0435", "Longest first") : t("\u041A\u043E\u0440\u043E\u0442\u043A\u0438\u0435", "Shortest first"));
+      try {
+        const before = this.a.length;
+        const result = await apply(
+          this.id,
+          signal,
+          this.s,
+          op,
+          this.a,
+          target,
+          this.dom,
+          details,
+          this.tick
+        );
+        check(this.id, signal);
+        this.a = result;
+        this.goal = null;
+        const text = removing ? t("\u2713 \u0423\u0434\u0430\u043B\u0435\u043D\u043E \u0438 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043E \xB7 ", "\u2713 Removed and verified \xB7 ") + (before - result.length) : t("\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \xB7 ", "\u2713 Order verified \xB7 ") + result.length;
+        this.notify(text, removing ? "removed" : "good");
+        if (this.s.reload) {
+          this.reloadTimer = window.setTimeout(() => {
+            if (panel !== this || listId() !== this.id || this.busy || this.dialog.open || this.message !== text)
+              return;
+            sessionStorage.setItem(
+              "yt-sort:result",
+              JSON.stringify({
+                id: this.id,
+                count: removing ? before - result.length : result.length,
+                at: Date.now(),
+                removing
+              })
+            );
+            location.reload();
+          }, 2600);
+        }
+      } catch (e) {
+        const key = signal.aborted ? "stop" : e.message;
+        const maybeChanged = this.didWrite || key === "verify";
+        this.notify(
+          this.msg(key) + (maybeChanged ? t(" \u0412\u043E\u0437\u043C\u043E\u0436\u043D\u044B \u0447\u0430\u0441\u0442\u0438\u0447\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F.", " Changes may be partial.") : ""),
+          "error"
+        );
+        this.log(key);
+        if (key === "verify" && !this.dom) this.ready = false;
+        if (!maybeChanged) this.goal = null;
+        if (!signal.aborted && !this.dom && !["verify", "limit", "storage", "login"].includes(key)) {
+          try {
+            this.a = await read(this.id, signal, removing);
+          } catch {
+            this.ready = false;
+          }
+        }
+      } finally {
+        this.busy = false;
+        this.render();
+      }
+    }
+  };
+  var panel;
+  function mount() {
+    const id = listId();
+    if (panel && panel.id !== id) {
+      panel.dispose();
+      panel = void 0;
+    }
+    if (!id) return;
+    if (panel?.host.isConnected) {
+      panel.theme();
+      if (!panel.busy && panel.ready && panel.blocked !== "partial" && panel.blocked !== access() && !panel.dialog.open)
+        panel.render();
+      return;
+    }
+    const slot = findMountPoint();
+    if (!slot?.el) return;
+    if (!panel && document.querySelector(".sort-playlist-wrapper")) return;
+    const existing = !!panel;
+    panel ??= new Panel(id);
+    if (slot.mode === "append") slot.el.append(panel.host);
+    else slot.el.after(panel.host);
+    if (!existing) void panel.start();
+  }
+  if (!("__ytSortLoaded" in window)) {
+    Object.assign(window, { __ytSortLoaded: true });
+    mount();
+    const schedule = () => setTimeout(mount, 80);
+    document.addEventListener("yt-navigate-finish", schedule);
+    window.addEventListener("popstate", schedule);
+    window.addEventListener("pagehide", () => panel?.control.abort());
+    new MutationObserver(() => panel?.theme()).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["dark"]
+    });
+    setInterval(() => {
+      if (panel || listId()) mount();
+    }, 1400);
+  }
 })();

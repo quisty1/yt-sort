@@ -1,0 +1,15 @@
+// ==UserScript==
+// @name              yt-sort
+// @namespace         https://github.com/quisty1/yt-sort/
+// @version           1.0.0
+// @description       Sort playlists by duration, see total watch time, and remove unavailable videos.
+// @author            Yaroslav
+// @homepageURL       https://github.com/quisty1/yt-sort
+// @supportURL        https://github.com/quisty1/yt-sort/issues
+// @icon              https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/icons/icon48.png
+// @downloadURL       https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/yt-sort.js
+// @updateURL         https://raw.githubusercontent.com/quisty1/yt-sort/main/extension/yt-sort.js
+// @match             https://www.youtube.com/*
+// @grant             none
+// @run-at            document-idle
+// ==/UserScript==
