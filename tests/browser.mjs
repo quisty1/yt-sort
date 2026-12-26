@@ -10,7 +10,7 @@ const context = await chromium.launchPersistentContext("", {
   viewport: { width: 660, height: 740 },
 });
 const p = context.pages()[0] || (await context.newPage());
-p.setDefaultTimeout(4000);
+p.setDefaultTimeout(process.env.CI ? 10000 : 4000);
 const errors = [];
 p.on("pageerror", (e) => errors.push(e.message));
 let videos = Array.from({ length: 128 }, (_, i) => ({
@@ -90,7 +90,18 @@ const shot = async (name, dialog = false) => {
   });
 };
 try {
+  // A cold browser can open the first page before it has registered the
+  // extension's content scripts, so reload until the panel is mounted.
   await p.goto(url);
+  for (let i = 0; ; i++) {
+    const mounted = await card
+      .waitFor({ state: "attached", timeout: 2000 })
+      .then(() => true)
+      .catch(() => false);
+    if (mounted) break;
+    assert(i < 7, "The extension did not load in Chromium");
+    await p.reload();
+  }
   await visible("Сортировать");
   await p.waitForTimeout(900);
   assert.equal(writes, 0);
