@@ -1,0 +1,19 @@
+tests/browser.mjs
+  s_82daa51daed5cd::t_6503520cf0f73d 13,93-94,96-104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cdf3f44436ea0593016799c288c8571cffc65b05",
+  "prompts": {},
+  "sessions": {
+    "s_82daa51daed5cd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6f1cc468-744e-4fbb-8146-4d33040812e5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Брагин Ярослав <bragin.yaroslav@zoloto585.ru>"
+    }
+  }
+}
