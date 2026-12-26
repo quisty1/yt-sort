@@ -33,6 +33,8 @@ import {
   select,
   line,
   icon,
+  hint,
+  tooltips,
   pageList,
 } from "./ui.ts";
 import css from "./panel.css";
@@ -125,6 +127,7 @@ class Panel {
   didWrite = false;
   started = 0;
   shownDesc = false;
+  hideTip = () => {};
   entered = false;
   ru() {
     return (
@@ -169,12 +172,8 @@ class Panel {
       },
       true,
     );
-    this.card.addEventListener("pointermove", (e) => {
-      const r = this.card.getBoundingClientRect();
-      this.card.style.setProperty("--x", e.clientX - r.left + "px");
-      this.card.style.setProperty("--y", e.clientY - r.top + "px");
-    });
     this.root.append(el("style", css), this.card, this.dialog);
+    this.hideTip = tooltips(this.root);
     this.theme();
   }
   theme() {
@@ -348,6 +347,7 @@ class Panel {
     const focused =
       this.root.activeElement?.getAttribute("aria-label") ||
       this.root.activeElement?.textContent;
+    this.hideTip();
     this.card.replaceChildren();
     this.card.classList.toggle("busy", this.busy);
     // Play the entrance only when fresh data appears, not on every click.
@@ -402,13 +402,19 @@ class Panel {
       if (!this.ready) this.card.append(box("skeleton"));
       this.card.append(
         this.status,
-        button(
-          t("Остановить", "Stop"),
-          () => {
-            this.control.abort();
-            this.notify(t("Останавливаем…", "Stopping…"));
-          },
-          "wide",
+        hint(
+          button(
+            t("Остановить", "Stop"),
+            () => {
+              this.control.abort();
+              this.notify(t("Останавливаем…", "Stopping…"));
+            },
+            "wide",
+          ),
+          this.t(
+            "Прервать операцию. Уже отправленные изменения могут сохраниться",
+            "Cancel the operation. Changes already sent may persist",
+          ),
         ),
       );
       return;
@@ -423,18 +429,27 @@ class Panel {
     if (!this.ready) {
       this.card.append(
         this.status,
-        button(
-          t("Повторить загрузку", "Retry loading"),
-          () => this.refresh(),
-          "wide",
+        hint(
+          button(
+            t("Повторить загрузку", "Retry loading"),
+            () => this.refresh(),
+            "wide",
+          ),
+          this.t("Загрузить плейлист ещё раз", "Load the playlist again"),
         ),
       );
       if (!this.dom && !this.goal && !access())
         this.card.append(
-          button(
-            t("Прочитать со страницы", "Read from page"),
-            () => this.refresh(true),
-            "plain wide",
+          hint(
+            button(
+              t("Прочитать со страницы", "Read from page"),
+              () => this.refresh(true),
+              "plain wide",
+            ),
+            this.t(
+              "Взять список из открытой страницы, а не через запрос к YouTube",
+              "Use the list shown on the page instead of requesting it",
+            ),
           ),
         );
       return;
@@ -506,6 +521,15 @@ class Panel {
           desc ? "desc" : "asc",
         );
         b.setAttribute("aria-pressed", String(desc === s.desc));
+        hint(
+          b,
+          desc
+            ? t("Сначала самые длинные видео", "Put the longest videos first")
+            : t(
+                "Сначала самые короткие видео",
+                "Put the shortest videos first",
+              ),
+        );
         segment.append(b);
       }
       const choices = ranges.map(([min, max], i) => [
@@ -561,11 +585,17 @@ class Panel {
             "muted",
           ),
         );
-      const sort = button(
-        t("Сортировать", "Sort playlist"),
-        () => this.preview(order(a, options(s)), "sort", false),
-        "primary wide",
-        s.desc ? "desc" : "asc",
+      const sort = hint(
+        button(
+          t("Сортировать", "Sort playlist"),
+          () => this.preview(order(a, options(s)), "sort", false),
+          "primary wide",
+          s.desc ? "desc" : "asc",
+        ),
+        this.t(
+          "Сразу переставить видео по длительности",
+          "Reorder videos by duration right away",
+        ),
       );
       sort.disabled = !match.length;
       this.card.append(sort);
@@ -573,10 +603,16 @@ class Panel {
     this.card.append(this.status);
     if (this.goal)
       this.card.append(
-        button(
-          t("Проверить повторно", "Verify again"),
-          () => this.refresh(),
-          "plain link wide",
+        hint(
+          button(
+            t("Проверить повторно", "Verify again"),
+            () => this.refresh(),
+            "plain link wide",
+          ),
+          this.t(
+            "Сверить порядок с YouTube",
+            "Check the order against YouTube",
+          ),
         ),
       );
     if (
@@ -587,37 +623,49 @@ class Panel {
       same([...this.goal].sort(), ids(a).sort())
     ) {
       this.card.append(
-        button(
-          t("Продолжить", "Resume"),
-          async () => {
-            const goal = this.goal!,
-              op = this.interrupted as "sort" | "restore";
-            await this.refresh();
-            if (
-              this.goal &&
-              this.ready &&
-              same([...goal].sort(), ids(this.a).sort())
-            )
-              this.preview(
-                restore(this.a, goal),
-                op,
-                true,
-                t(
-                  "Продолжение прерванной операции",
-                  "Resume interrupted operation",
-                ),
-              );
-          },
-          "wide",
+        hint(
+          button(
+            t("Продолжить", "Resume"),
+            async () => {
+              const goal = this.goal!,
+                op = this.interrupted as "sort" | "restore";
+              await this.refresh();
+              if (
+                this.goal &&
+                this.ready &&
+                same([...goal].sort(), ids(this.a).sort())
+              )
+                this.preview(
+                  restore(this.a, goal),
+                  op,
+                  true,
+                  t(
+                    "Продолжение прерванной операции",
+                    "Resume interrupted operation",
+                  ),
+                );
+            },
+            "wide",
+          ),
+          this.t(
+            "Продолжить прерванную операцию",
+            "Continue the interrupted operation",
+          ),
         ),
       );
     }
     if (this.tone === "good" && !this.blocked)
       this.card.append(
-        button(
-          t("Вернуть прежний порядок", "Undo sort"),
-          () => this.history(),
-          "plain link wide",
+        hint(
+          button(
+            t("Вернуть прежний порядок", "Undo sort"),
+            () => this.history(),
+            "plain link wide",
+          ),
+          this.t(
+            "Открыть историю и выбрать сохранённый порядок",
+            "Open history and pick a saved order",
+          ),
         ),
       );
     if (full) {
@@ -626,10 +674,21 @@ class Panel {
         const list = candidates(a, op);
         if (list.length)
           links.append(
-            button(
-              this.msg(op) + " · " + list.length,
-              () => this.cleanup(op),
-              "plain warn",
+            hint(
+              button(
+                this.msg(op) + " · " + list.length,
+                () => this.cleanup(op),
+                "plain warn",
+              ),
+              op === "cleanup"
+                ? t(
+                    "Просмотреть и удалить недоступные видео",
+                    "Review and remove unavailable videos",
+                  )
+                : t(
+                    "Просмотреть и удалить повторы",
+                    "Review and remove duplicates",
+                  ),
             ),
           );
       }
@@ -637,13 +696,30 @@ class Panel {
     }
     const tools = box(
       "row tools",
-      button(
-        t("Экспорт", "Export"),
-        () => this.exportDialog(),
-        "plain",
-        "download",
+      hint(
+        button(
+          t("Экспорт", "Export"),
+          () => this.exportDialog(),
+          "plain",
+          "download",
+        ),
+        this.t(
+          "Скачать или скопировать список видео",
+          "Download or copy the video list",
+        ),
       ),
-      button(t("История", "History"), () => this.history(), "plain", "history"),
+      hint(
+        button(
+          t("История", "History"),
+          () => this.history(),
+          "plain",
+          "history",
+        ),
+        this.t(
+          "Посмотреть и вернуть прошлый порядок",
+          "View and restore a previous order",
+        ),
+      ),
     );
     if (full) tools.append(refresh);
     this.card.append(tools);
@@ -725,44 +801,58 @@ class Panel {
     diagnostics.append(
       el("summary", t("Диагностика", "Diagnostics")),
       el("pre", this.logs() || "—"),
-      button(t("Копировать журнал", "Copy log"), () => this.copy(this.logs())),
-    );
-    const clearData = button(
-      t("Удалить локальные данные", "Clear local data"),
-      () =>
-        this.show(
-          t("Очистить данные?", "Clear data?"),
-          el(
-            "p",
-            t(
-              "История и настройки всех плейлистов будут удалены.",
-              "History and preferences for all lists will be deleted.",
-            ),
-          ),
-          this.footer(
-            button(
-              t("Удалить", "Delete"),
-              async () => {
-                try {
-                  await clear();
-                } catch {
-                  this.dialog.append(el("p", this.msg("storage"), "error"));
-                  return;
-                }
-                this.goal = null;
-                this.s = { ...defaults };
-                this.local = false;
-                sessionStorage.removeItem(logKey);
-                this.message = "";
-                this.tone = "";
-                this.dialog.close();
-                this.render();
-              },
-              "danger",
-            ),
-          ),
+      hint(
+        button(t("Копировать журнал", "Copy log"), () =>
+          this.copy(this.logs()),
         ),
-      "plain error",
+        this.t(
+          "Скопировать журнал работы расширения",
+          "Copy the extension log",
+        ),
+      ),
+    );
+    const clearData = hint(
+      button(
+        t("Удалить локальные данные", "Clear local data"),
+        () =>
+          this.show(
+            t("Очистить данные?", "Clear data?"),
+            el(
+              "p",
+              t(
+                "История и настройки всех плейлистов будут удалены.",
+                "History and preferences for all lists will be deleted.",
+              ),
+            ),
+            this.footer(
+              button(
+                t("Удалить", "Delete"),
+                async () => {
+                  try {
+                    await clear();
+                  } catch {
+                    this.dialog.append(el("p", this.msg("storage"), "error"));
+                    return;
+                  }
+                  this.goal = null;
+                  this.s = { ...defaults };
+                  this.local = false;
+                  sessionStorage.removeItem(logKey);
+                  this.message = "";
+                  this.tone = "";
+                  this.dialog.close();
+                  this.render();
+                },
+                "danger",
+              ),
+            ),
+          ),
+        "plain error",
+      ),
+      this.t(
+        "Стереть настройки и историю всех плейлистов",
+        "Erase preferences and history for all playlists",
+      ),
     );
     const commit = button(
       t("Сохранить", "Save"),
@@ -828,7 +918,10 @@ class Panel {
       diagnostics,
       clearData,
       this.footer(
-        button(t("Сбросить", "Reset"), () => this.settings({ ...defaults })),
+        hint(
+          button(t("Сбросить", "Reset"), () => this.settings({ ...defaults })),
+          this.t("Вернуть настройки по умолчанию", "Restore default settings"),
+        ),
         commit,
       ),
     );
@@ -930,16 +1023,28 @@ class Panel {
       ),
       field(t("Формат", "Format"), format),
       this.footer(
-        button(t("Скопировать список", "Copy list"), () =>
-          this.copy(serialize(this.a, "copy", this.id)),
+        hint(
+          button(t("Скопировать список", "Copy list"), () =>
+            this.copy(serialize(this.a, "copy", this.id)),
+          ),
+          this.t(
+            "Скопировать список видео в буфер обмена",
+            "Copy the video list to the clipboard",
+          ),
         ),
-        button(
-          t("Скачать", "Download"),
-          () => {
-            this.download(format.value);
-            this.dialog.close();
-          },
-          "primary",
+        hint(
+          button(
+            t("Скачать", "Download"),
+            () => {
+              this.download(format.value);
+              this.dialog.close();
+            },
+            "primary",
+          ),
+          this.t(
+            "Сохранить файл в выбранном формате",
+            "Save a file in the selected format",
+          ),
         ),
       ),
     );
@@ -1008,10 +1113,16 @@ class Panel {
       ),
       rows,
       this.footer(
-        button(
-          t("Применить", "Apply order"),
-          () => this.run(op, target),
-          "primary",
+        hint(
+          button(
+            t("Применить", "Apply order"),
+            () => this.run(op, target),
+            "primary",
+          ),
+          this.t(
+            "Записать этот порядок в плейлист",
+            "Save this order to the playlist",
+          ),
         ),
       ),
     );
@@ -1035,18 +1146,24 @@ class Panel {
       const old = new Set(entry.keys),
         added = this.a.filter((v) => !old.has(v.key)).length,
         missing = old.size - this.a.length + added;
-      const b = button(t("Вернуть", "Restore"), () =>
-        this.preview(
-          target,
-          "restore",
-          true,
-          t(
-            "Новых записей на своих местах — ",
-            "New entries kept in place — ",
-          ) +
-            added +
-            t(". Пропущено удалённых — ", ". Missing entries skipped — ") +
-            missing,
+      const b = hint(
+        button(t("Вернуть", "Restore"), () =>
+          this.preview(
+            target,
+            "restore",
+            true,
+            t(
+              "Новых записей на своих местах — ",
+              "New entries kept in place — ",
+            ) +
+              added +
+              t(". Пропущено удалённых — ", ". Missing entries skipped — ") +
+              missing,
+          ),
+        ),
+        this.t(
+          "Проверить и вернуть этот порядок",
+          "Review and restore this order",
         ),
       );
       b.disabled = !!this.blocked || same(ids(target), ids(this.a));
@@ -1137,29 +1254,46 @@ class Panel {
       if (dup)
         for (const last of [false, true])
           actions.append(
-            button(
+            hint(
+              button(
+                last
+                  ? t("Оставить последние", "Keep last")
+                  : t("Оставить первые", "Keep first"),
+                () => {
+                  selected.clear();
+                  const seen = new Set<string>();
+                  for (const v of last ? [...list].reverse() : list) {
+                    if (seen.has(v.id)) selected.add(v.key);
+                    seen.add(v.id);
+                  }
+                  render();
+                },
+              ),
               last
-                ? t("Оставить последние", "Keep last")
-                : t("Оставить первые", "Keep first"),
-              () => {
-                selected.clear();
-                const seen = new Set<string>();
-                for (const v of last ? [...list].reverse() : list) {
-                  if (seen.has(v.id)) selected.add(v.key);
-                  seen.add(v.id);
-                }
-                render();
-              },
+                ? t(
+                    "Отметить все повторы, кроме последнего",
+                    "Select all copies except the last",
+                  )
+                : t(
+                    "Отметить все повторы, кроме первого",
+                    "Select all copies except the first",
+                  ),
             ),
           );
       else
         actions.append(
-          button(t("Выбрать удалённые", "Select deleted"), () => {
-            selected.clear();
-            for (const v of list)
-              if (v.reason === "deleted") selected.add(v.key);
-            render();
-          }),
+          hint(
+            button(t("Выбрать удалённые", "Select deleted"), () => {
+              selected.clear();
+              for (const v of list)
+                if (v.reason === "deleted") selected.add(v.key);
+              render();
+            }),
+            this.t(
+              "Отметить видео, удалённые с YouTube",
+              "Select videos deleted from YouTube",
+            ),
+          ),
         );
     }
     this.show(
@@ -1181,10 +1315,13 @@ class Panel {
       ),
       actions,
       rows,
-      button(
-        t("Сохранить список", "Save list"),
-        () => this.download("json", list),
-        "plain link",
+      hint(
+        button(
+          t("Сохранить список", "Save list"),
+          () => this.download("json", list),
+          "plain link",
+        ),
+        this.t("Скачать эти записи в JSON", "Download these entries as JSON"),
       ),
       this.footer(remove),
     );

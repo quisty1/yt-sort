@@ -95,8 +95,19 @@ try {
   await p.waitForTimeout(900);
   assert.equal(writes, 0);
   await shot("panel");
+  const tip = p.locator(".sort-playlist-wrapper .tip");
+  await p.getByRole("button", { name: "Настройки" }).hover();
+  await tip.getByText("Настройки", { exact: true }).waitFor();
+  await p.getByRole("button", { name: "Сортировать", exact: true }).hover();
+  await tip.getByText("Сразу переставить").waitFor();
+  if (process.env.SHOTS)
+    await p.screenshot({ path: resolve(process.env.SHOTS, "tip.png") });
   await click("Настройки");
   await p.getByLabel("Обновлять страницу").uncheck();
+  await p.getByRole("button", { name: "Сбросить" }).hover();
+  await tip.getByText("Вернуть настройки").waitFor();
+  if (process.env.SHOTS)
+    await p.screenshot({ path: resolve(process.env.SHOTS, "tip-dialog.png") });
   await shot("settings", true);
   await click("Сохранить");
   await p.getByRole("combobox", { name: "Длительность" }).selectOption("1");
@@ -253,6 +264,12 @@ try {
   assert.deepEqual(errors, []);
   console.log("Browser scenarios passed. Mock batches:", writes);
 } catch (e) {
+  // Annotations are readable without signing in, unlike the job log.
+  if (process.env.GITHUB_ACTIONS)
+    console.log(
+      "::error title=Browser test::" +
+        String(e.stack).replaceAll("%", "%25").replaceAll("\n", "%0A"),
+    );
   console.log(
     await card
       .locator("section")

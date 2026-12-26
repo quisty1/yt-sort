@@ -680,11 +680,54 @@
     b.type = "button";
     if (glyph) b.prepend(icon(glyph));
     if (cls === "icon") {
-      b.title = label;
+      b.dataset.tip = label;
       b.setAttribute("aria-label", label);
     }
     b.onclick = () => click();
     return b;
+  }
+  function hint(e, text) {
+    e.dataset.tip = text;
+    if (!e.hasAttribute("aria-label")) e.setAttribute("aria-description", text);
+    return e;
+  }
+  function tooltips(root) {
+    const tip = el("div", "", "tip");
+    tip.popover = "manual";
+    tip.setAttribute("aria-hidden", "true");
+    root.append(tip);
+    let timer = 0, current = null;
+    const hide = () => {
+      clearTimeout(timer);
+      current = null;
+      if (tip.matches(":popover-open")) tip.hidePopover();
+    };
+    const show = (e) => {
+      const target = e.target instanceof Element ? e.target.closest("[data-tip]") : null;
+      if (target === current) return;
+      hide();
+      if (!target) return;
+      current = target;
+      timer = window.setTimeout(() => {
+        if (!target.isConnected) return hide();
+        tip.textContent = target.dataset.tip;
+        tip.showPopover();
+        const r = target.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+        const x = r.left + (r.width - w) / 2, y = r.bottom + 8;
+        tip.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";
+        tip.style.top = (y + h > innerHeight - 8 ? r.top - h - 8 : y) + "px";
+      }, 350);
+    };
+    root.addEventListener("pointerover", show);
+    root.addEventListener("focusin", (e) => {
+      if (e.target.matches(":focus-visible")) show(e);
+    });
+    root.addEventListener("focusout", hide);
+    root.host.addEventListener("pointerleave", hide);
+    root.addEventListener("pointerdown", hide);
+    root.addEventListener("keydown", hide);
+    window.addEventListener("scroll", hide, { capture: true, passive: true });
+    return hide;
   }
   function select(label, items, value) {
     const e = el("select");
@@ -734,7 +777,702 @@
   }
 
   // src/panel.css
-  var panel_default = ':host {\n  display: block;\n  min-width: 0;\n  width: 100%;\n  margin: 12px 0;\n  color-scheme: light;\n  --bg: #fff;\n  --surface: #f2f2f2;\n  --hover: #e8e8e8;\n  --text: #101010;\n  --dim: #606060;\n  --border: #0002;\n  --accent: #065fd4;\n  --warn: #885300;\n  --good: #13723d;\n  --danger: #b62320;\n  --main: #101010;\n  --ink: white;\n  --pressed: #303030;\n  font:\n    14px/1.4 Roboto,\n    Arial,\n    sans-serif;\n  text-align: start;\n  color: var(--text);\n  font-variant-numeric: tabular-nums;\n  letter-spacing: normal;\n}\n:host([dark]) {\n  color-scheme: dark;\n  --bg: #212121;\n  --surface: #303030;\n  --hover: #414141;\n  --text: #f5f5f5;\n  --dim: #b9b9b9;\n  --border: #fff2;\n  --accent: #63b4ff;\n  --good: #76db97;\n  --warn: #fac575;\n  --danger: #ff8884;\n  --main: #f4f4f4;\n  --ink: #111;\n  --pressed: #dcdcdc;\n}\n* {\n  box-sizing: border-box;\n}\nsection,\ndialog {\n  background: var(--bg);\n  color: var(--text);\n  border: 1px solid var(--border);\n  border-radius: 18px;\n  padding: 14px;\n}\nsection {\n  container-type: inline-size;\n}\ndialog {\n  width: min(470px, 94vw);\n  max-height: 88dvh;\n  padding: 22px;\n  box-shadow: 0 16px 60px #0004;\n  overscroll-behavior: contain;\n  animation: appear 0.16s ease-out;\n}\ndialog::backdrop {\n  background: #0009;\n}\n@keyframes appear {\n  from {\n    opacity: 0;\n    transform: translateY(6px);\n  }\n}\n@keyframes shimmer {\n  50% {\n    opacity: 0.4;\n  }\n}\n.row,\nheader,\nfooter,\nlabel,\n.line {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  justify-content: space-between;\n}\nheader {\n  gap: 4px;\n}\nfooter {\n  margin-top: 16px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n.line {\n  align-items: flex-start;\n  padding: 9px 0;\n  border-bottom: 1px solid var(--border);\n  overflow-wrap: anywhere;\n}\n.line > span:first-child {\n  flex: 1;\n  min-width: 0;\n}\n.line small {\n  max-width: 46%;\n  text-align: end;\n}\nlabel {\n  cursor: pointer;\n  margin: 11px 0;\n  justify-content: flex-start;\n}\nlabel input:not([type="checkbox"]),\nlabel select {\n  margin-inline-start: auto;\n}\ninput,\nselect,\nbutton {\n  font: inherit;\n  color: inherit;\n  border: 0;\n  background: var(--surface);\n  border-radius: 10px;\n  padding: 8px;\n  min-width: 0;\n}\ninput[type="checkbox"] {\n  width: 17px;\n  height: 17px;\n  flex: none;\n  margin: 0;\n  accent-color: var(--main);\n}\ninput[type="number"] {\n  width: 82px;\n}\nselect {\n  max-width: 100%;\n  cursor: pointer;\n  text-overflow: ellipsis;\n}\nbutton {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 6px;\n  font-weight: 500;\n  cursor: pointer;\n  transition:\n    background 0.15s,\n    transform 0.12s;\n  min-height: 34px;\n  padding: 7px 12px;\n  border-radius: 20px;\n}\nbutton:hover {\n  background: var(--hover);\n}\nbutton:active {\n  transform: scale(0.98);\n}\nbutton:disabled {\n  opacity: 0.48;\n  cursor: default;\n  transform: none;\n}\nbutton.primary {\n  color: var(--ink);\n  background: var(--main);\n  font-weight: 600;\n  min-height: 38px;\n}\nbutton.primary:hover {\n  background: var(--pressed);\n}\nbutton.danger {\n  color: white;\n  background: #ba2722;\n}\nbutton.danger:hover {\n  background: #a01e19;\n}\nbutton.plain,\n.icon {\n  background: transparent;\n  font-size: 13px;\n  padding: 6px;\n}\nbutton.plain:hover,\n.icon:hover {\n  background: var(--surface);\n}\n.icon {\n  width: 32px;\n  flex: none;\n}\nsvg {\n  width: 17px;\n  height: 17px;\n  flex: none;\n}\n.brand {\n  font-size: 16px;\n  font-weight: 700;\n  display: flex;\n  gap: 7px;\n  align-items: center;\n  margin-inline-end: auto;\n  letter-spacing: -0.4px;\n}\n.brand svg {\n  color: #f33;\n  width: 23px;\n  height: 23px;\n}\nsmall,\n.muted,\nsummary {\n  font-size: 13px;\n  color: var(--dim);\n}\nsummary {\n  cursor: pointer;\n  padding: 8px 0;\n}\nh2,\nh3,\np {\n  margin: 0;\n}\nh2 {\n  font-size: 19px;\n}\nh3 {\n  font-size: 14px;\n  margin: 12px 0 6px;\n}\np {\n  margin: 10px 0;\n  overflow-wrap: anywhere;\n}\n.hero {\n  padding: 9px 0 12px;\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  gap: 6px;\n}\n.hero strong {\n  font-size: 22px;\n  letter-spacing: -0.55px;\n  font-weight: 650;\n  display: block;\n}\n.hero small {\n  display: block;\n  margin-top: 1px;\n}\n.segment {\n  display: flex;\n  position: relative;\n  background: var(--surface);\n  border-radius: 12px;\n  padding: 3px;\n}\n.segment:before {\n  content: "";\n  position: absolute;\n  inset: 3px 50% 3px 3px;\n  background: var(--bg);\n  border-radius: 10px;\n  box-shadow: 0 1px 3px #0002;\n  transition: transform 0.18s;\n}\n.segment.reverse:before {\n  transform: translateX(100%);\n}\n.segment button {\n  background: transparent;\n  flex: 1;\n  font-size: 13px;\n  padding: 5px;\n  color: var(--dim);\n  position: relative;\n}\n.segment [aria-pressed="true"] {\n  color: var(--text);\n  font-weight: 600;\n}\n.wide {\n  width: 100%;\n  margin-top: 9px;\n}\n.range {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  margin-top: 8px;\n}\n.range select {\n  flex: 1;\n  font-size: 13px;\n  background: transparent;\n  border: 1px solid var(--border);\n}\n.tools {\n  border-top: 1px solid var(--border);\n  margin-top: 10px;\n  padding-top: 5px;\n  gap: 0;\n  flex-wrap: wrap;\n}\n.tools button {\n  color: var(--dim);\n}\n.warn {\n  color: var(--warn);\n}\n.good {\n  color: var(--good);\n}\n.error {\n  color: var(--danger);\n}\n.link {\n  color: var(--accent);\n}\n.notice {\n  font-size: 13px;\n  margin-top: 8px;\n  animation: appear 0.15s;\n}\n.scroll {\n  max-height: 43dvh;\n  overflow: auto;\n  margin-top: 10px;\n  padding: 0 6px;\n  overscroll-behavior: contain;\n}\n.scroll label {\n  align-items: flex-start;\n  overflow-wrap: anywhere;\n}\n.scroll label small {\n  display: block;\n}\nprogress {\n  accent-color: var(--accent);\n  height: 10px;\n  width: 100%;\n  margin: 8px 0;\n}\n.bars {\n  display: grid;\n  grid-template-columns: auto 1fr auto;\n  gap: 6px 12px;\n  align-items: center;\n  margin: 10px 0;\n  font-size: 13px;\n}\n.skeleton {\n  border-radius: 9px;\n  height: 52px;\n  background: var(--surface);\n  animation: shimmer 1s infinite;\n  margin: 10px 0;\n}\npre {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  font: 12px/1.5 monospace;\n  max-height: 190px;\n  overflow: auto;\n}\n:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\n@container (max-width:248px) {\n  .hero strong {\n    font-size: 18px;\n  }\n  .segment button {\n    font-size: 12px;\n    gap: 2px;\n  }\n  .tools button.plain svg {\n    display: none;\n  }\n  .brand {\n    font-size: 14px;\n  }\n  .segment svg {\n    display: none;\n  }\n}\n/* Motion */\nsection {\n  position: relative;\n  isolation: isolate;\n  overflow: hidden;\n  transition:\n    border-color 0.25s,\n    box-shadow 0.25s;\n}\nsection::before {\n  content: "";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  pointer-events: none;\n  opacity: 0;\n  background: radial-gradient(\n    220px circle at var(--x, 50%) var(--y, 0),\n    color-mix(in srgb, var(--accent) 16%, transparent),\n    transparent\n  );\n  transition: opacity 0.3s;\n}\nsvg,\nsvg path {\n  transform-box: fill-box;\n  transform-origin: center;\n  transition: transform 0.3s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\n.i-logo path,\n.i-graph path {\n  transform-origin: bottom;\n}\n.i-asc path,\n.i-desc path {\n  transform-origin: left;\n}\nsvg path:nth-child(2) {\n  transition-delay: 0.05s;\n}\nsvg path:nth-child(3) {\n  transition-delay: 0.1s;\n}\nbutton {\n  transition:\n    background 0.18s,\n    color 0.18s,\n    box-shadow 0.18s,\n    transform 0.18s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\nbutton.primary {\n  position: relative;\n  overflow: hidden;\n}\nbutton.primary::after {\n  content: "";\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  background: linear-gradient(\n    105deg,\n    transparent 35%,\n    color-mix(in srgb, var(--ink) 30%, transparent) 50%,\n    transparent 65%\n  );\n  transform: translateX(-100%);\n}\nselect,\ninput {\n  transition:\n    background 0.18s,\n    border-color 0.18s,\n    box-shadow 0.18s;\n}\n.line,\n.scroll label {\n  transition: background 0.18s;\n}\n.segment::before {\n  transition: transform 0.28s cubic-bezier(0.3, 1.3, 0.6, 1);\n}\ndialog::backdrop {\n  animation: fade 0.2s;\n}\n.bars progress {\n  transform-origin: left;\n  animation: grow 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;\n}\n.bars progress:nth-of-type(2) {\n  animation-delay: 0.05s;\n}\n.bars progress:nth-of-type(3) {\n  animation-delay: 0.1s;\n}\n.bars progress:nth-of-type(4) {\n  animation-delay: 0.15s;\n}\n.bars progress:nth-of-type(5) {\n  animation-delay: 0.2s;\n}\n.enter > :not(header) {\n  animation: appear 0.3s ease-out backwards;\n}\n.enter > :nth-child(3) {\n  animation-delay: 0.04s;\n}\n.enter > :nth-child(4) {\n  animation-delay: 0.08s;\n}\n.enter > :nth-child(5) {\n  animation-delay: 0.12s;\n}\n.enter > :nth-child(n + 6) {\n  animation-delay: 0.16s;\n}\n.notice.good,\n.notice.removed {\n  animation: pop 0.4s cubic-bezier(0.3, 1.6, 0.6, 1);\n}\n.busy .i-logo path {\n  animation: equalize 0.8s ease-in-out infinite alternate;\n}\n.busy .i-logo path:nth-child(2) {\n  animation-delay: -0.5s;\n}\n.busy .i-logo path:nth-child(3) {\n  animation-delay: -0.25s;\n}\n@media (hover: hover) {\n  section:hover {\n    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));\n    box-shadow: 0 6px 22px #0002;\n  }\n  section:hover::before {\n    opacity: 1;\n  }\n  .brand:hover .i-logo path:nth-child(1),\n  button:enabled:hover .i-graph path:nth-child(1) {\n    transform: scaleY(1.5);\n  }\n  .brand:hover .i-logo path:nth-child(2),\n  button:enabled:hover .i-graph path:nth-child(2) {\n    transform: scaleY(0.6);\n  }\n  .brand:hover .i-logo path:nth-child(3),\n  button:enabled:hover .i-graph path:nth-child(3) {\n    transform: scaleY(1.2);\n  }\n  button.primary:enabled:hover {\n    transform: translateY(-2px);\n    box-shadow: 0 6px 16px color-mix(in srgb, var(--main) 28%, transparent);\n  }\n  button.primary:enabled:hover::after {\n    transform: translateX(100%);\n    transition: transform 0.6s ease-out;\n  }\n  button:enabled:hover .i-asc path,\n  button:enabled:hover .i-desc path {\n    animation: draw 0.4s ease-out backwards;\n  }\n  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(2) {\n    animation-delay: 0.07s;\n  }\n  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(3) {\n    animation-delay: 0.14s;\n  }\n  .segment button:hover {\n    background: transparent;\n    color: var(--text);\n  }\n  .segment:not(.reverse):has(button:last-child:hover)::before {\n    transform: translateX(5%);\n  }\n  .segment.reverse:has(button:first-of-type:hover)::before {\n    transform: translateX(95%);\n  }\n  .range select:hover {\n    border-color: var(--accent);\n    background: var(--surface);\n  }\n  .tools button:hover {\n    color: var(--text);\n  }\n  button.danger:enabled:hover {\n    box-shadow: 0 4px 14px #ba272255;\n  }\n  button:hover .i-settings {\n    transform: scaleX(-1);\n  }\n  button:hover .i-refresh {\n    transform: rotate(180deg);\n  }\n  button:hover .i-close {\n    transform: rotate(90deg);\n  }\n  button:hover .i-history {\n    transform: rotate(-35deg);\n  }\n  button:hover .i-compact {\n    transform: scaleY(0.75);\n  }\n  button:hover .i-up {\n    transform: translateY(-3px);\n  }\n  button:hover .i-down,\n  button:hover .i-download path:first-child {\n    transform: translateY(3px);\n  }\n  .line:hover,\n  .scroll label:hover {\n    background: color-mix(in srgb, var(--surface) 60%, transparent);\n  }\n}\nbutton:enabled:active,\nbutton.primary:enabled:active {\n  transform: scale(0.96);\n}\n@keyframes fade {\n  from {\n    opacity: 0;\n  }\n}\n@keyframes grow {\n  from {\n    transform: scaleX(0);\n  }\n}\n@keyframes draw {\n  from {\n    transform: scaleX(0.2);\n  }\n}\n@keyframes pop {\n  from {\n    opacity: 0;\n    transform: scale(0.92);\n  }\n}\n@keyframes equalize {\n  from {\n    transform: scaleY(0.45);\n  }\n  to {\n    transform: scaleY(1.15);\n  }\n}\n@media (prefers-reduced-motion: reduce) {\n  *,\n  *::before,\n  *::after,\n  *::backdrop {\n    transition: none !important;\n    animation: none !important;\n  }\n}\n.issues {\n  flex-wrap: wrap;\n  gap: 0;\n  margin-top: 6px;\n}\n.issues button {\n  padding: 5px 3px;\n  font-size: 12px;\n}\n.removed {\n  color: var(--good);\n}\n@container (max-width:240px) {\n  .hero {\n    flex-wrap: wrap;\n  }\n  .hero small {\n    font-size: 12px;\n  }\n  .hero strong {\n    font-size: 16px;\n  }\n  .issues {\n    justify-content: center;\n  }\n  .segment button {\n    overflow-wrap: anywhere;\n  }\n}\n\n.notice:empty {\n  display: none;\n}\n';
+  var panel_default = `:host {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  margin: 12px 0;
+  color-scheme: light;
+  --bg: #fff;
+  --surface: #f2f2f2;
+  --hover: #e8e8e8;
+  --text: #101010;
+  --dim: #606060;
+  --border: #0002;
+  --accent: #065fd4;
+  --warn: #885300;
+  --good: #13723d;
+  --danger: #b62320;
+  --main: #101010;
+  --ink: white;
+  --pressed: #303030;
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23606060' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  font:
+    14px/1.4 Roboto,
+    Arial,
+    sans-serif;
+  text-align: start;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+}
+:host([dark]) {
+  color-scheme: dark;
+  --bg: #212121;
+  --surface: #303030;
+  --hover: #414141;
+  --text: #f5f5f5;
+  --dim: #b9b9b9;
+  --border: #fff2;
+  --accent: #63b4ff;
+  --good: #76db97;
+  --warn: #fac575;
+  --danger: #ff8884;
+  --main: #f4f4f4;
+  --ink: #111;
+  --pressed: #dcdcdc;
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b9b9b9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+}
+* {
+  box-sizing: border-box;
+}
+section,
+dialog {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 14px;
+}
+section {
+  container-type: inline-size;
+}
+dialog {
+  width: min(470px, 94vw);
+  max-height: 88dvh;
+  padding: 22px;
+  box-shadow: 0 16px 60px #0004;
+  overscroll-behavior: contain;
+  animation: appear 0.16s ease-out;
+}
+dialog::backdrop {
+  background: #0009;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes shimmer {
+  50% {
+    opacity: 0.4;
+  }
+}
+.row,
+header,
+footer,
+label,
+.line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+header {
+  gap: 4px;
+}
+footer {
+  margin-top: 16px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.line {
+  align-items: flex-start;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.line > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.line small {
+  max-width: 46%;
+  text-align: end;
+}
+label {
+  cursor: pointer;
+  margin: 11px 0;
+  justify-content: flex-start;
+}
+label input:not([type="checkbox"]),
+label select {
+  margin-inline-start: auto;
+}
+input,
+select,
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 8px;
+  min-width: 0;
+}
+input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--main);
+}
+input[type="number"] {
+  width: 82px;
+}
+select {
+  appearance: none;
+  background: var(--surface) var(--chevron) no-repeat right 12px center / 16px;
+  padding-inline: 12px 36px;
+  max-width: 100%;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    transform 0.12s;
+  min-height: 34px;
+  padding: 7px 12px;
+  border-radius: 20px;
+}
+button:hover {
+  background: var(--hover);
+}
+button:active {
+  transform: scale(0.98);
+}
+button:disabled {
+  opacity: 0.48;
+  cursor: default;
+  transform: none;
+}
+button.primary {
+  color: var(--ink);
+  background: var(--main);
+  font-weight: 600;
+  min-height: 38px;
+}
+button.primary:hover {
+  background: var(--pressed);
+}
+button.danger {
+  color: white;
+  background: #ba2722;
+}
+button.danger:hover {
+  background: #a01e19;
+}
+button.plain,
+.icon {
+  background: transparent;
+  font-size: 13px;
+  padding: 6px;
+}
+button.plain:hover,
+.icon:hover {
+  background: var(--surface);
+}
+.icon {
+  width: 32px;
+  flex: none;
+}
+svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+.brand {
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  margin-inline-end: auto;
+  letter-spacing: -0.4px;
+}
+.brand svg {
+  color: #f33;
+  width: 23px;
+  height: 23px;
+}
+small,
+.muted,
+summary {
+  font-size: 13px;
+  color: var(--dim);
+}
+summary {
+  cursor: pointer;
+  padding: 8px 0;
+}
+h2,
+h3,
+p {
+  margin: 0;
+}
+h2 {
+  font-size: 19px;
+}
+h3 {
+  font-size: 14px;
+  margin: 12px 0 6px;
+}
+p {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.hero {
+  padding: 9px 0 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.hero strong {
+  font-size: 22px;
+  letter-spacing: -0.55px;
+  font-weight: 650;
+  display: block;
+}
+.hero small {
+  display: block;
+  margin-top: 1px;
+}
+.segment {
+  display: flex;
+  position: relative;
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 3px;
+}
+.segment:before {
+  content: "";
+  position: absolute;
+  inset: 3px 50% 3px 3px;
+  background: var(--bg);
+  border-radius: 10px;
+  box-shadow: 0 1px 3px #0002;
+  transition: transform 0.18s;
+}
+.segment.reverse:before {
+  transform: translateX(100%);
+}
+.segment button {
+  background: transparent;
+  flex: 1;
+  font-size: 13px;
+  padding: 5px;
+  color: var(--dim);
+  position: relative;
+}
+.segment [aria-pressed="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+.wide {
+  width: 100%;
+  margin-top: 9px;
+}
+.range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.range select {
+  flex: 1;
+  font-size: 13px;
+  background-color: transparent;
+  border: 1px solid var(--border);
+}
+.tools {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 5px;
+  gap: 0;
+  flex-wrap: wrap;
+}
+.tools button {
+  color: var(--dim);
+}
+.warn {
+  color: var(--warn);
+}
+.good {
+  color: var(--good);
+}
+.error {
+  color: var(--danger);
+}
+.link {
+  color: var(--accent);
+}
+.notice {
+  font-size: 13px;
+  margin-top: 8px;
+  animation: appear 0.15s;
+}
+.scroll {
+  max-height: 43dvh;
+  overflow: auto;
+  margin-top: 10px;
+  padding: 0 6px;
+  overscroll-behavior: contain;
+}
+.scroll label {
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+.scroll label small {
+  display: block;
+}
+progress {
+  accent-color: var(--accent);
+  height: 10px;
+  width: 100%;
+  margin: 8px 0;
+}
+.bars {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 6px 12px;
+  align-items: center;
+  margin: 10px 0;
+  font-size: 13px;
+}
+.skeleton {
+  border-radius: 9px;
+  height: 52px;
+  background: var(--surface);
+  animation: shimmer 1s infinite;
+  margin: 10px 0;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.5 monospace;
+  max-height: 190px;
+  overflow: auto;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@container (max-width:248px) {
+  .hero strong {
+    font-size: 18px;
+  }
+  .segment button {
+    font-size: 12px;
+    gap: 2px;
+  }
+  .tools button.plain svg {
+    display: none;
+  }
+  .brand {
+    font-size: 14px;
+  }
+  .segment svg {
+    display: none;
+  }
+}
+.tip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-width: min(260px, 90vw);
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--main);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.35;
+  pointer-events: none;
+  box-shadow: 0 4px 14px #0004;
+  animation: appear 0.15s ease-out;
+}
+
+/* Motion */
+section {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  transition:
+    border-color 0.25s,
+    box-shadow 0.25s;
+}
+svg,
+svg path {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 0.3s cubic-bezier(0.3, 1.6, 0.6, 1);
+}
+.i-logo path,
+.i-graph path {
+  transform-origin: bottom;
+}
+.i-asc path,
+.i-desc path {
+  transform-origin: left;
+}
+svg path:nth-child(2) {
+  transition-delay: 0.05s;
+}
+svg path:nth-child(3) {
+  transition-delay: 0.1s;
+}
+button {
+  transition:
+    background 0.18s,
+    color 0.18s,
+    box-shadow 0.18s,
+    transform 0.18s cubic-bezier(0.3, 1.6, 0.6, 1);
+}
+button.primary {
+  position: relative;
+  overflow: hidden;
+}
+button.primary::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 35%,
+    color-mix(in srgb, var(--ink) 30%, transparent) 50%,
+    transparent 65%
+  );
+  transform: translateX(-100%);
+}
+select,
+input {
+  transition:
+    background 0.18s,
+    border-color 0.18s,
+    box-shadow 0.18s;
+}
+.line,
+.scroll label {
+  transition: background 0.18s;
+}
+.segment::before {
+  transition: transform 0.28s cubic-bezier(0.3, 1.3, 0.6, 1);
+}
+dialog::backdrop {
+  animation: fade 0.2s;
+}
+.bars progress {
+  transform-origin: left;
+  animation: grow 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+.bars progress:nth-of-type(2) {
+  animation-delay: 0.05s;
+}
+.bars progress:nth-of-type(3) {
+  animation-delay: 0.1s;
+}
+.bars progress:nth-of-type(4) {
+  animation-delay: 0.15s;
+}
+.bars progress:nth-of-type(5) {
+  animation-delay: 0.2s;
+}
+.enter > :not(header) {
+  animation: appear 0.3s ease-out backwards;
+}
+.enter > :nth-child(3) {
+  animation-delay: 0.04s;
+}
+.enter > :nth-child(4) {
+  animation-delay: 0.08s;
+}
+.enter > :nth-child(5) {
+  animation-delay: 0.12s;
+}
+.enter > :nth-child(n + 6) {
+  animation-delay: 0.16s;
+}
+.notice.good,
+.notice.removed {
+  animation: pop 0.4s cubic-bezier(0.3, 1.6, 0.6, 1);
+}
+.busy .i-logo path {
+  animation: equalize 0.8s ease-in-out infinite alternate;
+}
+.busy .i-logo path:nth-child(2) {
+  animation-delay: -0.5s;
+}
+.busy .i-logo path:nth-child(3) {
+  animation-delay: -0.25s;
+}
+@media (hover: hover) {
+  section:hover {
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+    box-shadow: 0 6px 22px #0002;
+  }
+  .brand:hover .i-logo path:nth-child(1),
+  button:enabled:hover .i-graph path:nth-child(1) {
+    transform: scaleY(1.5);
+  }
+  .brand:hover .i-logo path:nth-child(2),
+  button:enabled:hover .i-graph path:nth-child(2) {
+    transform: scaleY(0.6);
+  }
+  .brand:hover .i-logo path:nth-child(3),
+  button:enabled:hover .i-graph path:nth-child(3) {
+    transform: scaleY(1.2);
+  }
+  button.primary:enabled:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 16px color-mix(in srgb, var(--main) 28%, transparent);
+  }
+  button.primary:enabled:hover::after {
+    transform: translateX(100%);
+    transition: transform 0.6s ease-out;
+  }
+  button:enabled:hover .i-asc path,
+  button:enabled:hover .i-desc path {
+    animation: draw 0.4s ease-out backwards;
+  }
+  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(2) {
+    animation-delay: 0.07s;
+  }
+  button:enabled:hover :is(.i-asc, .i-desc) path:nth-child(3) {
+    animation-delay: 0.14s;
+  }
+  .segment button:hover {
+    background: transparent;
+    color: var(--text);
+  }
+  .segment:not(.reverse):has(button:last-child:hover)::before {
+    transform: translateX(5%);
+  }
+  .segment.reverse:has(button:first-of-type:hover)::before {
+    transform: translateX(95%);
+  }
+  .range select:hover {
+    border-color: var(--accent);
+    background-color: var(--surface);
+  }
+  .tools button:hover {
+    color: var(--text);
+  }
+  button.danger:enabled:hover {
+    box-shadow: 0 4px 14px #ba272255;
+  }
+  button:hover .i-settings {
+    transform: scaleX(-1);
+  }
+  button:hover .i-refresh {
+    transform: rotate(180deg);
+  }
+  button:hover .i-close {
+    transform: rotate(90deg);
+  }
+  button:hover .i-history {
+    transform: rotate(-35deg);
+  }
+  button:hover .i-compact {
+    transform: scaleY(0.75);
+  }
+  button:hover .i-up {
+    transform: translateY(-3px);
+  }
+  button:hover .i-down,
+  button:hover .i-download path:first-child {
+    transform: translateY(3px);
+  }
+  .line:hover,
+  .scroll label:hover {
+    background: color-mix(in srgb, var(--surface) 60%, transparent);
+  }
+}
+button:enabled:active,
+button.primary:enabled:active {
+  transform: scale(0.96);
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+@keyframes draw {
+  from {
+    transform: scaleX(0.2);
+  }
+}
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+@keyframes equalize {
+  from {
+    transform: scaleY(0.45);
+  }
+  to {
+    transform: scaleY(1.15);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  *::backdrop {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+.issues {
+  flex-wrap: wrap;
+  gap: 0;
+  margin-top: 6px;
+}
+.issues button {
+  padding: 5px 3px;
+  font-size: 12px;
+}
+.removed {
+  color: var(--good);
+}
+@container (max-width:240px) {
+  .hero {
+    flex-wrap: wrap;
+  }
+  .hero small {
+    font-size: 12px;
+  }
+  .hero strong {
+    font-size: 16px;
+  }
+  .issues {
+    justify-content: center;
+  }
+  .segment button {
+    overflow-wrap: anywhere;
+  }
+}
+
+.notice:empty {
+  display: none;
+}
+`;
 
   // src/main.ts
   var messages = {
@@ -825,6 +1563,8 @@
     didWrite = false;
     started = 0;
     shownDesc = false;
+    hideTip = () => {
+    };
     entered = false;
     ru() {
       return this.s.lang === "ru" || this.s.lang === "auto" && /^ru/i.test(document.documentElement.lang || navigator.language);
@@ -855,12 +1595,8 @@
         },
         true
       );
-      this.card.addEventListener("pointermove", (e) => {
-        const r = this.card.getBoundingClientRect();
-        this.card.style.setProperty("--x", e.clientX - r.left + "px");
-        this.card.style.setProperty("--y", e.clientY - r.top + "px");
-      });
       this.root.append(el("style", panel_default), this.card, this.dialog);
+      this.hideTip = tooltips(this.root);
       this.theme();
     }
     theme() {
@@ -1003,6 +1739,7 @@
       const t = this.t, s = this.s, a = this.a, data = stats(a);
       const collapsed = s.mode === "closed", full = s.mode === "full";
       const focused = this.root.activeElement?.getAttribute("aria-label") || this.root.activeElement?.textContent;
+      this.hideTip();
       this.card.replaceChildren();
       this.card.classList.toggle("busy", this.busy);
       const enter = this.ready && !this.busy && !this.entered;
@@ -1053,13 +1790,19 @@
         if (!this.ready) this.card.append(box("skeleton"));
         this.card.append(
           this.status,
-          button(
-            t("\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", "Stop"),
-            () => {
-              this.control.abort();
-              this.notify(t("\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u043C\u2026", "Stopping\u2026"));
-            },
-            "wide"
+          hint(
+            button(
+              t("\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C", "Stop"),
+              () => {
+                this.control.abort();
+                this.notify(t("\u041E\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u043C\u2026", "Stopping\u2026"));
+              },
+              "wide"
+            ),
+            this.t(
+              "\u041F\u0440\u0435\u0440\u0432\u0430\u0442\u044C \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E. \u0423\u0436\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043C\u043E\u0433\u0443\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C\u0441\u044F",
+              "Cancel the operation. Changes already sent may persist"
+            )
           )
         );
         return;
@@ -1074,18 +1817,27 @@
       if (!this.ready) {
         this.card.append(
           this.status,
-          button(
-            t("\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0443", "Retry loading"),
-            () => this.refresh(),
-            "wide"
+          hint(
+            button(
+              t("\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0443", "Retry loading"),
+              () => this.refresh(),
+              "wide"
+            ),
+            this.t("\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 \u0435\u0449\u0451 \u0440\u0430\u0437", "Load the playlist again")
           )
         );
         if (!this.dom && !this.goal && !access())
           this.card.append(
-            button(
-              t("\u041F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u0441\u043E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B", "Read from page"),
-              () => this.refresh(true),
-              "plain wide"
+            hint(
+              button(
+                t("\u041F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u0441\u043E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B", "Read from page"),
+                () => this.refresh(true),
+                "plain wide"
+              ),
+              this.t(
+                "\u0412\u0437\u044F\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0438\u0437 \u043E\u0442\u043A\u0440\u044B\u0442\u043E\u0439 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B, \u0430 \u043D\u0435 \u0447\u0435\u0440\u0435\u0437 \u0437\u0430\u043F\u0440\u043E\u0441 \u043A YouTube",
+                "Use the list shown on the page instead of requesting it"
+              )
             )
           );
         return;
@@ -1153,6 +1905,13 @@
             desc ? "desc" : "asc"
           );
           b.setAttribute("aria-pressed", String(desc === s.desc));
+          hint(
+            b,
+            desc ? t("\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0441\u0430\u043C\u044B\u0435 \u0434\u043B\u0438\u043D\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E", "Put the longest videos first") : t(
+              "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0441\u0430\u043C\u044B\u0435 \u043A\u043E\u0440\u043E\u0442\u043A\u0438\u0435 \u0432\u0438\u0434\u0435\u043E",
+              "Put the shortest videos first"
+            )
+          );
           segment.append(b);
         }
         const choices = ranges.map(([min, max], i) => [
@@ -1193,11 +1952,17 @@
               "muted"
             )
           );
-        const sort = button(
-          t("\u0421\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C", "Sort playlist"),
-          () => this.preview(order(a, options(s)), "sort", false),
-          "primary wide",
-          s.desc ? "desc" : "asc"
+        const sort = hint(
+          button(
+            t("\u0421\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C", "Sort playlist"),
+            () => this.preview(order(a, options(s)), "sort", false),
+            "primary wide",
+            s.desc ? "desc" : "asc"
+          ),
+          this.t(
+            "\u0421\u0440\u0430\u0437\u0443 \u043F\u0435\u0440\u0435\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u0432\u0438\u0434\u0435\u043E \u043F\u043E \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u0438",
+            "Reorder videos by duration right away"
+          )
         );
         sort.disabled = !match.length;
         this.card.append(sort);
@@ -1205,40 +1970,58 @@
       this.card.append(this.status);
       if (this.goal)
         this.card.append(
-          button(
-            t("\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E", "Verify again"),
-            () => this.refresh(),
-            "plain link wide"
+          hint(
+            button(
+              t("\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E", "Verify again"),
+              () => this.refresh(),
+              "plain link wide"
+            ),
+            this.t(
+              "\u0421\u0432\u0435\u0440\u0438\u0442\u044C \u043F\u043E\u0440\u044F\u0434\u043E\u043A \u0441 YouTube",
+              "Check the order against YouTube"
+            )
           )
         );
       if (this.goal && !this.blocked && this.interrupted && !["cleanup", "duplicates"].includes(this.interrupted) && same([...this.goal].sort(), ids(a).sort())) {
         this.card.append(
-          button(
-            t("\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C", "Resume"),
-            async () => {
-              const goal = this.goal, op = this.interrupted;
-              await this.refresh();
-              if (this.goal && this.ready && same([...goal].sort(), ids(this.a).sort()))
-                this.preview(
-                  restore(this.a, goal),
-                  op,
-                  true,
-                  t(
-                    "\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u043E\u0439 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u0438",
-                    "Resume interrupted operation"
-                  )
-                );
-            },
-            "wide"
+          hint(
+            button(
+              t("\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C", "Resume"),
+              async () => {
+                const goal = this.goal, op = this.interrupted;
+                await this.refresh();
+                if (this.goal && this.ready && same([...goal].sort(), ids(this.a).sort()))
+                  this.preview(
+                    restore(this.a, goal),
+                    op,
+                    true,
+                    t(
+                      "\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u043E\u0439 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u0438",
+                      "Resume interrupted operation"
+                    )
+                  );
+              },
+              "wide"
+            ),
+            this.t(
+              "\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u0443\u044E \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E",
+              "Continue the interrupted operation"
+            )
           )
         );
       }
       if (this.tone === "good" && !this.blocked)
         this.card.append(
-          button(
-            t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u0435\u0436\u043D\u0438\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A", "Undo sort"),
-            () => this.history(),
-            "plain link wide"
+          hint(
+            button(
+              t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u0435\u0436\u043D\u0438\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A", "Undo sort"),
+              () => this.history(),
+              "plain link wide"
+            ),
+            this.t(
+              "\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0438\u0441\u0442\u043E\u0440\u0438\u044E \u0438 \u0432\u044B\u0431\u0440\u0430\u0442\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A",
+              "Open history and pick a saved order"
+            )
           )
         );
       if (full) {
@@ -1247,10 +2030,19 @@
           const list = candidates(a, op);
           if (list.length)
             links.append(
-              button(
-                this.msg(op) + " \xB7 " + list.length,
-                () => this.cleanup(op),
-                "plain warn"
+              hint(
+                button(
+                  this.msg(op) + " \xB7 " + list.length,
+                  () => this.cleanup(op),
+                  "plain warn"
+                ),
+                op === "cleanup" ? t(
+                  "\u041F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0438 \u0443\u0434\u0430\u043B\u0438\u0442\u044C \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E",
+                  "Review and remove unavailable videos"
+                ) : t(
+                  "\u041F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0438 \u0443\u0434\u0430\u043B\u0438\u0442\u044C \u043F\u043E\u0432\u0442\u043E\u0440\u044B",
+                  "Review and remove duplicates"
+                )
               )
             );
         }
@@ -1258,13 +2050,30 @@
       }
       const tools = box(
         "row tools",
-        button(
-          t("\u042D\u043A\u0441\u043F\u043E\u0440\u0442", "Export"),
-          () => this.exportDialog(),
-          "plain",
-          "download"
+        hint(
+          button(
+            t("\u042D\u043A\u0441\u043F\u043E\u0440\u0442", "Export"),
+            () => this.exportDialog(),
+            "plain",
+            "download"
+          ),
+          this.t(
+            "\u0421\u043A\u0430\u0447\u0430\u0442\u044C \u0438\u043B\u0438 \u0441\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0432\u0438\u0434\u0435\u043E",
+            "Download or copy the video list"
+          )
         ),
-        button(t("\u0418\u0441\u0442\u043E\u0440\u0438\u044F", "History"), () => this.history(), "plain", "history")
+        hint(
+          button(
+            t("\u0418\u0441\u0442\u043E\u0440\u0438\u044F", "History"),
+            () => this.history(),
+            "plain",
+            "history"
+          ),
+          this.t(
+            "\u041F\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0438 \u0432\u0435\u0440\u043D\u0443\u0442\u044C \u043F\u0440\u043E\u0448\u043B\u044B\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A",
+            "View and restore a previous order"
+          )
+        )
       );
       if (full) tools.append(refresh);
       this.card.append(tools);
@@ -1333,43 +2142,58 @@
       diagnostics.append(
         el("summary", t("\u0414\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0430", "Diagnostics")),
         el("pre", this.logs() || "\u2014"),
-        button(t("\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0436\u0443\u0440\u043D\u0430\u043B", "Copy log"), () => this.copy(this.logs()))
+        hint(
+          button(
+            t("\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0436\u0443\u0440\u043D\u0430\u043B", "Copy log"),
+            () => this.copy(this.logs())
+          ),
+          this.t(
+            "\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0436\u0443\u0440\u043D\u0430\u043B \u0440\u0430\u0431\u043E\u0442\u044B \u0440\u0430\u0441\u0448\u0438\u0440\u0435\u043D\u0438\u044F",
+            "Copy the extension log"
+          )
+        )
       );
-      const clearData = button(
-        t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435", "Clear local data"),
-        () => this.show(
-          t("\u041E\u0447\u0438\u0441\u0442\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435?", "Clear data?"),
-          el(
-            "p",
-            t(
-              "\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0432\u0441\u0435\u0445 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432 \u0431\u0443\u0434\u0443\u0442 \u0443\u0434\u0430\u043B\u0435\u043D\u044B.",
-              "History and preferences for all lists will be deleted."
+      const clearData = hint(
+        button(
+          t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435", "Clear local data"),
+          () => this.show(
+            t("\u041E\u0447\u0438\u0441\u0442\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435?", "Clear data?"),
+            el(
+              "p",
+              t(
+                "\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0432\u0441\u0435\u0445 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432 \u0431\u0443\u0434\u0443\u0442 \u0443\u0434\u0430\u043B\u0435\u043D\u044B.",
+                "History and preferences for all lists will be deleted."
+              )
+            ),
+            this.footer(
+              button(
+                t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C", "Delete"),
+                async () => {
+                  try {
+                    await clear();
+                  } catch {
+                    this.dialog.append(el("p", this.msg("storage"), "error"));
+                    return;
+                  }
+                  this.goal = null;
+                  this.s = { ...defaults };
+                  this.local = false;
+                  sessionStorage.removeItem(logKey);
+                  this.message = "";
+                  this.tone = "";
+                  this.dialog.close();
+                  this.render();
+                },
+                "danger"
+              )
             )
           ),
-          this.footer(
-            button(
-              t("\u0423\u0434\u0430\u043B\u0438\u0442\u044C", "Delete"),
-              async () => {
-                try {
-                  await clear();
-                } catch {
-                  this.dialog.append(el("p", this.msg("storage"), "error"));
-                  return;
-                }
-                this.goal = null;
-                this.s = { ...defaults };
-                this.local = false;
-                sessionStorage.removeItem(logKey);
-                this.message = "";
-                this.tone = "";
-                this.dialog.close();
-                this.render();
-              },
-              "danger"
-            )
-          )
+          "plain error"
         ),
-        "plain error"
+        this.t(
+          "\u0421\u0442\u0435\u0440\u0435\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u044E \u0432\u0441\u0435\u0445 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432",
+          "Erase preferences and history for all playlists"
+        )
       );
       const commit = button(
         t("\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C", "Save"),
@@ -1435,7 +2259,10 @@
         diagnostics,
         clearData,
         this.footer(
-          button(t("\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C", "Reset"), () => this.settings({ ...defaults })),
+          hint(
+            button(t("\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C", "Reset"), () => this.settings({ ...defaults })),
+            this.t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E", "Restore default settings")
+          ),
           commit
         )
       );
@@ -1524,17 +2351,29 @@
         ),
         field(t("\u0424\u043E\u0440\u043C\u0430\u0442", "Format"), format),
         this.footer(
-          button(
-            t("\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Copy list"),
-            () => this.copy(serialize(this.a, "copy", this.id))
+          hint(
+            button(
+              t("\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Copy list"),
+              () => this.copy(serialize(this.a, "copy", this.id))
+            ),
+            this.t(
+              "\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0432\u0438\u0434\u0435\u043E \u0432 \u0431\u0443\u0444\u0435\u0440 \u043E\u0431\u043C\u0435\u043D\u0430",
+              "Copy the video list to the clipboard"
+            )
           ),
-          button(
-            t("\u0421\u043A\u0430\u0447\u0430\u0442\u044C", "Download"),
-            () => {
-              this.download(format.value);
-              this.dialog.close();
-            },
-            "primary"
+          hint(
+            button(
+              t("\u0421\u043A\u0430\u0447\u0430\u0442\u044C", "Download"),
+              () => {
+                this.download(format.value);
+                this.dialog.close();
+              },
+              "primary"
+            ),
+            this.t(
+              "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0444\u0430\u0439\u043B \u0432 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u043E\u043C \u0444\u043E\u0440\u043C\u0430\u0442\u0435",
+              "Save a file in the selected format"
+            )
           )
         )
       );
@@ -1590,10 +2429,16 @@
         ),
         rows,
         this.footer(
-          button(
-            t("\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C", "Apply order"),
-            () => this.run(op, target),
-            "primary"
+          hint(
+            button(
+              t("\u041F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u044C", "Apply order"),
+              () => this.run(op, target),
+              "primary"
+            ),
+            this.t(
+              "\u0417\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u044D\u0442\u043E\u0442 \u043F\u043E\u0440\u044F\u0434\u043E\u043A \u0432 \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442",
+              "Save this order to the playlist"
+            )
           )
         )
       );
@@ -1612,16 +2457,22 @@
         const target = restore(this.a, entry.keys);
         const title = new Date(entry.at).toLocaleString(this.ru() ? "ru" : "en") + " \xB7 " + entry.keys.length;
         const old = new Set(entry.keys), added = this.a.filter((v) => !old.has(v.key)).length, missing = old.size - this.a.length + added;
-        const b = button(
-          t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C", "Restore"),
-          () => this.preview(
-            target,
-            "restore",
-            true,
-            t(
-              "\u041D\u043E\u0432\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u043D\u0430 \u0441\u0432\u043E\u0438\u0445 \u043C\u0435\u0441\u0442\u0430\u0445 \u2014 ",
-              "New entries kept in place \u2014 "
-            ) + added + t(". \u041F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0445 \u2014 ", ". Missing entries skipped \u2014 ") + missing
+        const b = hint(
+          button(
+            t("\u0412\u0435\u0440\u043D\u0443\u0442\u044C", "Restore"),
+            () => this.preview(
+              target,
+              "restore",
+              true,
+              t(
+                "\u041D\u043E\u0432\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u043D\u0430 \u0441\u0432\u043E\u0438\u0445 \u043C\u0435\u0441\u0442\u0430\u0445 \u2014 ",
+                "New entries kept in place \u2014 "
+              ) + added + t(". \u041F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043E \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0445 \u2014 ", ". Missing entries skipped \u2014 ") + missing
+            )
+          ),
+          this.t(
+            "\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0438 \u0432\u0435\u0440\u043D\u0443\u0442\u044C \u044D\u0442\u043E\u0442 \u043F\u043E\u0440\u044F\u0434\u043E\u043A",
+            "Review and restore this order"
           )
         );
         b.disabled = !!this.blocked || same(ids(target), ids(this.a));
@@ -1699,27 +2550,42 @@
         if (dup)
           for (const last of [false, true])
             actions.append(
-              button(
-                last ? t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435", "Keep last") : t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u0435\u0440\u0432\u044B\u0435", "Keep first"),
-                () => {
-                  selected.clear();
-                  const seen = /* @__PURE__ */ new Set();
-                  for (const v of last ? [...list].reverse() : list) {
-                    if (seen.has(v.id)) selected.add(v.key);
-                    seen.add(v.id);
+              hint(
+                button(
+                  last ? t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435", "Keep last") : t("\u041E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043F\u0435\u0440\u0432\u044B\u0435", "Keep first"),
+                  () => {
+                    selected.clear();
+                    const seen = /* @__PURE__ */ new Set();
+                    for (const v of last ? [...list].reverse() : list) {
+                      if (seen.has(v.id)) selected.add(v.key);
+                      seen.add(v.id);
+                    }
+                    render();
                   }
-                  render();
-                }
+                ),
+                last ? t(
+                  "\u041E\u0442\u043C\u0435\u0442\u0438\u0442\u044C \u0432\u0441\u0435 \u043F\u043E\u0432\u0442\u043E\u0440\u044B, \u043A\u0440\u043E\u043C\u0435 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u0433\u043E",
+                  "Select all copies except the last"
+                ) : t(
+                  "\u041E\u0442\u043C\u0435\u0442\u0438\u0442\u044C \u0432\u0441\u0435 \u043F\u043E\u0432\u0442\u043E\u0440\u044B, \u043A\u0440\u043E\u043C\u0435 \u043F\u0435\u0440\u0432\u043E\u0433\u043E",
+                  "Select all copies except the first"
+                )
               )
             );
         else
           actions.append(
-            button(t("\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435", "Select deleted"), () => {
-              selected.clear();
-              for (const v of list)
-                if (v.reason === "deleted") selected.add(v.key);
-              render();
-            })
+            hint(
+              button(t("\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435", "Select deleted"), () => {
+                selected.clear();
+                for (const v of list)
+                  if (v.reason === "deleted") selected.add(v.key);
+                render();
+              }),
+              this.t(
+                "\u041E\u0442\u043C\u0435\u0442\u0438\u0442\u044C \u0432\u0438\u0434\u0435\u043E, \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0441 YouTube",
+                "Select videos deleted from YouTube"
+              )
+            )
           );
       }
       this.show(
@@ -1737,10 +2603,13 @@
         ),
         actions,
         rows,
-        button(
-          t("\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Save list"),
-          () => this.download("json", list),
-          "plain link"
+        hint(
+          button(
+            t("\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A", "Save list"),
+            () => this.download("json", list),
+            "plain link"
+          ),
+          this.t("\u0421\u043A\u0430\u0447\u0430\u0442\u044C \u044D\u0442\u0438 \u0437\u0430\u043F\u0438\u0441\u0438 \u0432 JSON", "Download these entries as JSON")
         ),
         this.footer(remove)
       );

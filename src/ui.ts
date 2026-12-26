@@ -57,11 +57,62 @@ export function button(
   b.type = "button";
   if (glyph) b.prepend(icon(glyph));
   if (cls === "icon") {
-    b.title = label;
+    b.dataset.tip = label;
     b.setAttribute("aria-label", label);
   }
   b.onclick = () => click();
   return b;
+}
+export function hint<T extends HTMLElement>(e: T, text: string) {
+  e.dataset.tip = text;
+  if (!e.hasAttribute("aria-label")) e.setAttribute("aria-description", text);
+  return e;
+}
+// Hints use a popover: it stays above modal dialogs and is never clipped.
+export function tooltips(root: ShadowRoot) {
+  const tip = el("div", "", "tip");
+  tip.popover = "manual";
+  tip.setAttribute("aria-hidden", "true");
+  root.append(tip);
+  let timer = 0,
+    current: HTMLElement | null = null;
+  const hide = () => {
+    clearTimeout(timer);
+    current = null;
+    if (tip.matches(":popover-open")) tip.hidePopover();
+  };
+  const show = (e: Event) => {
+    const target =
+      e.target instanceof Element
+        ? e.target.closest<HTMLElement>("[data-tip]")
+        : null;
+    if (target === current) return;
+    hide();
+    if (!target) return;
+    current = target;
+    timer = window.setTimeout(() => {
+      if (!target.isConnected) return hide();
+      tip.textContent = target.dataset.tip!;
+      tip.showPopover();
+      const r = target.getBoundingClientRect(),
+        w = tip.offsetWidth,
+        h = tip.offsetHeight;
+      const x = r.left + (r.width - w) / 2,
+        y = r.bottom + 8;
+      tip.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";
+      tip.style.top = (y + h > innerHeight - 8 ? r.top - h - 8 : y) + "px";
+    }, 350);
+  };
+  root.addEventListener("pointerover", show);
+  root.addEventListener("focusin", (e) => {
+    if ((e.target as Element).matches(":focus-visible")) show(e);
+  });
+  root.addEventListener("focusout", hide);
+  (root.host as HTMLElement).addEventListener("pointerleave", hide);
+  root.addEventListener("pointerdown", hide);
+  root.addEventListener("keydown", hide);
+  window.addEventListener("scroll", hide, { capture: true, passive: true });
+  return hide;
 }
 export function select(label: string, items: string[][], value: string) {
   const e = el("select");
