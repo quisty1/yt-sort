@@ -7,7 +7,7 @@ import {
   type Action,
 } from "./core.ts";
 import { read, check, send, pause, assertWritable } from "./youtube.ts";
-import { access, drag, domRead } from "./dom.ts";
+import { access, drag } from "./dom.ts";
 import { backup, type Settings } from "./store.ts";
 export type Operation = "sort" | "restore" | "cleanup" | "duplicates";
 export function candidates(a: Video[], op: Operation) {
@@ -30,6 +30,7 @@ export async function apply(
   s: Settings,
   op: Operation,
   before: Video[],
+  live: Video[],
   target: Video[],
   dom: boolean,
   range: string,
@@ -61,12 +62,7 @@ export async function apply(
       throw Error("changed");
     if (removing && !canRemove(fresh, target, op)) throw Error("changed");
   };
-  tick("checking");
-  const live = dom
-    ? await domRead(list, signal, s.delay)
-    : await read(list, signal);
   validate(live);
-  guard();
   if (same(goal, initial)) return live;
   if (!removing) {
     await backup(list, {

@@ -72,9 +72,12 @@ await context.route("**/*", async (route) => {
     });
   return route.fulfill({
     json: {
-      playlistHeaderRenderer: {
-        numVideosText: { simpleText: videos.length + " видео" },
-      },
+      playlistHeaderRenderer:
+        mode === "noHeader"
+          ? undefined
+          : {
+              numVideosText: { simpleText: videos.length + " видео" },
+            },
       playlistVideoListRenderer: { contents: rows },
     },
   });
@@ -146,6 +149,14 @@ try {
   assert.equal(await p.locator("dialog input:checked").count(), 0);
   await shot("cleanup", true);
   await p.keyboard.press("Escape");
+  // A video added elsewhere is only visible on the second API page.
+  videos.push({
+    ...videos[3],
+    videoId: "new",
+    setVideoId: "added",
+    lengthSeconds: "5",
+  });
+  start.push("added");
   await click("Сортировать");
   assert.equal(await p.locator("dialog[open]").count(), 0);
   await visible("Порядок подтверждён");
@@ -231,6 +242,30 @@ try {
   await visible("Order verified");
   await p.waitForEvent("load", { timeout: 6000 });
   await visible("Order verified");
+  await visible("Sort playlist");
+  // Even when the cached order is correct, check for new entries.
+  mode = "noHeader";
+  await p.locator("main").evaluate((main, n) => {
+    main.insertAdjacentHTML(
+      "beforeend",
+      `<div class="metadata-stats"><span>${n} videos</span></div>`,
+    );
+  }, videos.length);
+  videos.push({
+    ...videos[0],
+    videoId: "latest",
+    setVideoId: "latest",
+    lengthSeconds: "1",
+  });
+  await click("Sort playlist");
+  await visible("Order verified · " + videos.length);
+  assert.equal(keys()[0], "latest");
+  const sortedWrites = writes;
+  await click("Sort playlist");
+  await visible("Already in order");
+  assert.equal(writes, sortedWrites);
+  mode = "";
+  await p.locator("main .metadata-stats").evaluate((e) => e.remove());
   await p.evaluate(() => document.querySelector("#reorder").remove());
   await visible("Read only");
   assert.equal(await p.getByText("Sort playlist").count(), 0);

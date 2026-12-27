@@ -12,7 +12,7 @@ import {
   complete,
   type Video,
 } from "./core.ts";
-import { listId, read, check, config } from "./youtube.ts";
+import { listId, read, check, config, assertWritable } from "./youtube.ts";
 import { access, findMountPoint, domRead } from "./dom.ts";
 import { apply, candidates, type Operation } from "./operations.ts";
 import {
@@ -80,6 +80,14 @@ const messages: Record<string, [string, string]> = {
   offline: [
     "Нет связи с YouTube. Обновите данные.",
     "Could not reach YouTube. Refresh the data.",
+  ],
+  ordered: [
+    "✓ Порядок уже правильный. Изменения не нужны.",
+    "✓ Already in order. No changes needed.",
+  ],
+  noMatches: [
+    "Измените диапазон. Подходящих видео нет.",
+    "No matches. Change the range.",
   ],
   checking: ["Проверяем плейлист…", "Checking playlist…"],
   sorting: ["Сортируем", "Sorting"],
@@ -578,17 +586,14 @@ class Panel {
                   a.length +
                   " · " +
                   this.duration(stats(match).total)
-              : t(
-                  "Измените диапазон. Подходящих видео нет.",
-                  "No matches. Change the range.",
-                ),
+              : this.msg("noMatches"),
             "muted",
           ),
         );
       const sort = hint(
         button(
           t("Сортировать", "Sort playlist"),
-          () => this.preview(order(a, options(s)), "sort", false),
+          () => this.run("sort"),
           "primary wide",
           s.desc ? "desc" : "asc",
         ),
@@ -597,7 +602,7 @@ class Panel {
           "Reorder videos by duration right away",
         ),
       );
-      sort.disabled = !match.length;
+      sort.disabled = this.dom && !match.length;
       this.card.append(sort);
     }
     this.card.append(this.status);
@@ -638,7 +643,6 @@ class Panel {
                 this.preview(
                   restore(this.a, goal),
                   op,
-                  true,
                   t(
                     "Продолжение прерванной операции",
                     "Resume interrupted operation",
@@ -1049,24 +1053,15 @@ class Panel {
       ),
     );
   }
-  preview(target: Video[], op: "sort" | "restore", show = true, note = "") {
+  preview(target: Video[], op: "sort" | "restore", note = "") {
     const t = this.t,
       a = this.a,
       keys = ids(a),
       goal = ids(target);
     if (same(keys, goal)) {
       this.dialog.close();
-      this.notify(
-        t(
-          "✓ Порядок уже правильный. Изменения не нужны.",
-          "✓ Already in order. No changes needed.",
-        ),
-      );
+      this.notify(this.msg("ordered"));
       this.render();
-      return;
-    }
-    if (!show) {
-      void this.run(op, target);
       return;
     }
     const positions = new Map(keys.map((key, i) => [key, i + 1]));
@@ -1151,7 +1146,6 @@ class Panel {
           this.preview(
             target,
             "restore",
-            true,
             t(
               "Новых записей на своих местах — ",
               "New entries kept in place — ",
@@ -1356,7 +1350,7 @@ class Panel {
         ),
       );
   };
-  async run(op: Operation, target: Video[]) {
+  async run(...[op, target]: ["sort"] | [Operation, Video[]]) {
     if (this.busy || !this.ready || !this.host.isConnected) return;
     this.dialog.close();
     clearTimeout(this.reloadTimer);
@@ -1364,7 +1358,7 @@ class Panel {
     this.tone = "";
     this.lastStage = "";
     this.didWrite = false;
-    this.goal = ids(target);
+    this.goal = null;
     this.interrupted = op;
     this.control = new AbortController();
     const signal = this.control.signal;
@@ -1378,6 +1372,27 @@ class Panel {
         ? t("Длинные", "Longest first")
         : t("Короткие", "Shortest first"));
     try {
+      this.tick("checking");
+      const live = this.dom
+        ? await domRead(this.id, signal, this.s.delay)
+        : await read(this.id, signal);
+      check(this.id, signal);
+      // Only a direct sort has no previously reviewed target.
+      if (!target) {
+        assertWritable(live);
+        this.a = live;
+        const rule = options(this.s);
+        if (!live.some((v) => eligible(v, rule))) {
+          this.notify(this.msg("noMatches"));
+          return;
+        }
+        target = order(live, rule);
+        if (same(ids(live), ids(target))) {
+          this.notify(this.msg("ordered"));
+          return;
+        }
+      }
+      this.goal = ids(target);
       const before = this.a.length;
       const result = await apply(
         this.id,
@@ -1385,6 +1400,7 @@ class Panel {
         this.s,
         op,
         this.a,
+        live,
         target,
         this.dom,
         details,

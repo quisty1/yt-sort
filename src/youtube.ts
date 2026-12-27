@@ -197,8 +197,13 @@ export async function read(
     token = part.token;
   } while (token);
   check(list, signal);
-  const expected = reported ?? (afterDelete ? null : count());
-  if (expected !== null && out.length !== expected) throw Error("partial");
+  // The open tab can predate additions. Only the API reports an exact total.
+  const minimum = afterDelete || reported !== null ? null : count();
+  if (
+    (reported !== null && out.length !== reported) ||
+    (minimum !== null && out.length < minimum)
+  )
+    throw Error("partial");
   return out;
 }
 export function assertWritable(a: Video[]) {

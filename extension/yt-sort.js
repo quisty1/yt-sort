@@ -293,8 +293,9 @@
       token = part.token;
     } while (token);
     check(list, signal);
-    const expected = reported ?? (afterDelete ? null : count());
-    if (expected !== null && out.length !== expected) throw Error("partial");
+    const minimum = afterDelete || reported !== null ? null : count();
+    if (reported !== null && out.length !== reported || minimum !== null && out.length < minimum)
+      throw Error("partial");
     return out;
   }
   function assertWritable(a) {
@@ -533,7 +534,7 @@
       (v) => keep.has(v.key) || allowed.has(v.key) && (op !== "duplicates" || target.some((x) => x.id === v.id && !x.reason))
     );
   }
-  async function apply(list, signal, s, op, before, target, dom, range, tick) {
+  async function apply(list, signal, s, op, before, live, target, dom, range, tick) {
     const removing = op === "cleanup" || op === "duplicates";
     const guard = () => {
       check(list, signal);
@@ -553,10 +554,7 @@
         throw Error("changed");
       if (removing && !canRemove(fresh, target, op)) throw Error("changed");
     };
-    tick("checking");
-    const live = dom ? await domRead(list, signal, s.delay) : await read(list, signal);
     validate(live);
-    guard();
     if (same(goal, initial)) return live;
     if (!removing) {
       await backup(list, {
@@ -1517,6 +1515,14 @@ button.primary:enabled:active {
       "\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 YouTube. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0434\u0430\u043D\u043D\u044B\u0435.",
       "Could not reach YouTube. Refresh the data."
     ],
+    ordered: [
+      "\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u0443\u0436\u0435 \u043F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439. \u0418\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043D\u0435 \u043D\u0443\u0436\u043D\u044B.",
+      "\u2713 Already in order. No changes needed."
+    ],
+    noMatches: [
+      "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u0435 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D. \u041F\u043E\u0434\u0445\u043E\u0434\u044F\u0449\u0438\u0445 \u0432\u0438\u0434\u0435\u043E \u043D\u0435\u0442.",
+      "No matches. Change the range."
+    ],
     checking: ["\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u043C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u2026", "Checking playlist\u2026"],
     sorting: ["\u0421\u043E\u0440\u0442\u0438\u0440\u0443\u0435\u043C", "Sorting"],
     retry: ["\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u0441\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u043A\u0430", "Correcting order"],
@@ -1945,17 +1951,14 @@ button.primary:enabled:active {
           this.card.append(
             el(
               "p",
-              match.length ? t("\u041F\u043E\u0434\u0445\u043E\u0434\u0438\u0442 ", "Matches ") + match.length + " / " + a.length + " \xB7 " + this.duration(stats(match).total) : t(
-                "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u0435 \u0434\u0438\u0430\u043F\u0430\u0437\u043E\u043D. \u041F\u043E\u0434\u0445\u043E\u0434\u044F\u0449\u0438\u0445 \u0432\u0438\u0434\u0435\u043E \u043D\u0435\u0442.",
-                "No matches. Change the range."
-              ),
+              match.length ? t("\u041F\u043E\u0434\u0445\u043E\u0434\u0438\u0442 ", "Matches ") + match.length + " / " + a.length + " \xB7 " + this.duration(stats(match).total) : this.msg("noMatches"),
               "muted"
             )
           );
         const sort = hint(
           button(
             t("\u0421\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C", "Sort playlist"),
-            () => this.preview(order(a, options(s)), "sort", false),
+            () => this.run("sort"),
             "primary wide",
             s.desc ? "desc" : "asc"
           ),
@@ -1964,7 +1967,7 @@ button.primary:enabled:active {
             "Reorder videos by duration right away"
           )
         );
-        sort.disabled = !match.length;
+        sort.disabled = this.dom && !match.length;
         this.card.append(sort);
       }
       this.card.append(this.status);
@@ -1994,7 +1997,6 @@ button.primary:enabled:active {
                   this.preview(
                     restore(this.a, goal),
                     op,
-                    true,
                     t(
                       "\u041F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u043E\u0439 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u0438",
                       "Resume interrupted operation"
@@ -2378,21 +2380,12 @@ button.primary:enabled:active {
         )
       );
     }
-    preview(target, op, show = true, note = "") {
+    preview(target, op, note = "") {
       const t = this.t, a = this.a, keys = ids(a), goal = ids(target);
       if (same(keys, goal)) {
         this.dialog.close();
-        this.notify(
-          t(
-            "\u2713 \u041F\u043E\u0440\u044F\u0434\u043E\u043A \u0443\u0436\u0435 \u043F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439. \u0418\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043D\u0435 \u043D\u0443\u0436\u043D\u044B.",
-            "\u2713 Already in order. No changes needed."
-          )
-        );
+        this.notify(this.msg("ordered"));
         this.render();
-        return;
-      }
-      if (!show) {
-        void this.run(op, target);
         return;
       }
       const positions = new Map(keys.map((key, i) => [key, i + 1]));
@@ -2463,7 +2456,6 @@ button.primary:enabled:active {
             () => this.preview(
               target,
               "restore",
-              true,
               t(
                 "\u041D\u043E\u0432\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 \u043D\u0430 \u0441\u0432\u043E\u0438\u0445 \u043C\u0435\u0441\u0442\u0430\u0445 \u2014 ",
                 "New entries kept in place \u2014 "
@@ -2642,7 +2634,7 @@ button.primary:enabled:active {
           )
         );
     };
-    async run(op, target) {
+    async run(...[op, target]) {
       if (this.busy || !this.ready || !this.host.isConnected) return;
       this.dialog.close();
       clearTimeout(this.reloadTimer);
@@ -2650,7 +2642,7 @@ button.primary:enabled:active {
       this.tone = "";
       this.lastStage = "";
       this.didWrite = false;
-      this.goal = ids(target);
+      this.goal = null;
       this.interrupted = op;
       this.control = new AbortController();
       const signal = this.control.signal;
@@ -2658,6 +2650,24 @@ button.primary:enabled:active {
       const t = this.t, removing = op === "cleanup" || op === "duplicates";
       const details = this.rangeLabel() + " \xB7 " + (this.s.desc ? t("\u0414\u043B\u0438\u043D\u043D\u044B\u0435", "Longest first") : t("\u041A\u043E\u0440\u043E\u0442\u043A\u0438\u0435", "Shortest first"));
       try {
+        this.tick("checking");
+        const live = this.dom ? await domRead(this.id, signal, this.s.delay) : await read(this.id, signal);
+        check(this.id, signal);
+        if (!target) {
+          assertWritable(live);
+          this.a = live;
+          const rule = options(this.s);
+          if (!live.some((v) => eligible(v, rule))) {
+            this.notify(this.msg("noMatches"));
+            return;
+          }
+          target = order(live, rule);
+          if (same(ids(live), ids(target))) {
+            this.notify(this.msg("ordered"));
+            return;
+          }
+        }
+        this.goal = ids(target);
         const before = this.a.length;
         const result = await apply(
           this.id,
@@ -2665,6 +2675,7 @@ button.primary:enabled:active {
           this.s,
           op,
           this.a,
+          live,
           target,
           this.dom,
           details,
