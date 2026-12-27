@@ -1,0 +1,30 @@
+src/operations.ts
+  s_f2efe6f556f76d::t_ddfddae2e4091d 10,33
+tests/browser.mjs
+  s_f2efe6f556f76d::t_3273f2f8f2483e 75-80,152-156,158-159,245-250,252-257,259-268
+  s_f2efe6f556f76d::t_df70e1d2086866 157,251,258
+extension/yt-sort.js
+  s_f2efe6f556f76d::t_bce74977637dbe 1518-1525,1954,1961,1970,2383,2387,2637,2645,2653-2666
+  s_f2efe6f556f76d::t_bfd349f173c207 296-298,537,2667-2670,2678
+src/youtube.ts
+  s_f2efe6f556f76d::t_ddfddae2e4091d 200-206
+src/main.ts
+  s_f2efe6f556f76d::t_ddfddae2e4091d 596,605,1056,1353,1361,1375-1381,1383-1385,1387-1390,1392-1395,1403
+  s_f2efe6f556f76d::t_bce74977637dbe 15,84-91,589,1063,1382,1386,1391
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0c3b223574793316554beabd8bc94ee6d81395ef",
+  "prompts": {},
+  "sessions": {
+    "s_f2efe6f556f76d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b7da-05d3-7892-8585-518a7014e6cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Брагин Ярослав <bragin.yaroslav@zoloto585.ru>"
+    }
+  }
+}
