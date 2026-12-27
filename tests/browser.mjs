@@ -10,7 +10,7 @@ const context = await chromium.launchPersistentContext("", {
   viewport: { width: 660, height: 740 },
 });
 const p = context.pages()[0] || (await context.newPage());
-p.setDefaultTimeout(process.env.CI ? 10000 : 4000);
+p.setDefaultTimeout(4000);
 const errors = [];
 p.on("pageerror", (e) => errors.push(e.message));
 let videos = Array.from({ length: 128 }, (_, i) => ({
@@ -310,12 +310,6 @@ try {
   assert.deepEqual(errors, []);
   console.log("Browser scenarios passed. Mock batches:", writes);
 } catch (e) {
-  // Annotations are readable without signing in, unlike the job log.
-  if (process.env.GITHUB_ACTIONS)
-    console.log(
-      "::error title=Browser test::" +
-        String(e.stack).replaceAll("%", "%25").replaceAll("\n", "%0A"),
-    );
   console.log(
     await card
       .locator("section")

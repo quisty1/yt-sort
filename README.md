@@ -62,7 +62,7 @@ The extension reads page metadata and uses the current YouTube session to reques
 
 ## Development
 
-Use Node.js 24 and npm. The checked-in extension works without a build step.
+Use Node.js 24 and npm. The checked-in extension works without a build step. Run the following checks locally before committing changes.
 
 ```sh
 npm ci
@@ -75,4 +75,4 @@ npm run e2e
 
 The browser suite loads the unpacked extension in a temporary Chromium profile. All network traffic is intercepted. It never uses a real account. Set `CHROME_BIN` to use an existing Chromium binary and `SHOTS` to save screenshots.
 
-Edit `src/`, then build `extension/yt-sort.js`. The same bundle can run as a userscript. The Chrome package also needs `extension/context.js`, the read-only adapter for page metadata. The main extension runs in the isolated world. CI checks types, planner tests, generated bundle consistency and browser behavior.
+Edit `src/`, then build `extension/yt-sort.js`. The same bundle can run as a userscript. The Chrome package also needs `extension/context.js`, the read-only adapter for page metadata. The main extension runs in the isolated world.
