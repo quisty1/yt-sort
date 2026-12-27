@@ -1,10 +1,18 @@
 # yt-sort 1.0
 
+[Download ZIP](https://github.com/quisty1/yt-sort/releases/latest) · [Changelog](CHANGELOG.md)
+
+Unzip to a permanent folder. Open chrome://extensions, enable Developer mode, choose Load unpacked and select the folder containing manifest.json. To update, replace its contents at the same path and click Reload. Refresh open tabs.
+
+Check the ZIP with `shasum -a 256 -c SHA256SUMS` from the folder containing both release files.
+
 [English](#english) · [Русский](#русский)
 
 ## English
 
 Sort editable YouTube playlists, including **Watch Later**, by duration. The extension runs in the playlist page. No separate account, analytics or external service.
+
+![Playlist sorting controls](docs/playlist.png)
 
 ### Install
 
