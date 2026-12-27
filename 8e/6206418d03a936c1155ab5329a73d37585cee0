@@ -1,0 +1,21 @@
+tests/browser.mjs
+  s_f2efe6f556f76d::t_5b0bea81b1b6ee 13
+README.md
+  s_f2efe6f556f76d::t_5b0bea81b1b6ee 65,78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8e6206418d03a936c1155ab5329a73d37585cee0",
+  "prompts": {},
+  "sessions": {
+    "s_f2efe6f556f76d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b7da-05d3-7892-8585-518a7014e6cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Брагин Ярослав <bragin.yaroslav@zoloto585.ru>"
+    }
+  }
+}
