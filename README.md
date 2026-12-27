@@ -12,8 +12,6 @@ Check the ZIP with `shasum -a 256 -c SHA256SUMS` from the folder containing both
 
 Sort editable YouTube playlists, including **Watch Later**, by duration. The extension runs in the playlist page. No separate account, analytics or external service.
 
-![Playlist sorting controls](docs/playlist.png)
-
 ### Install
 
 1. Open `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**.
